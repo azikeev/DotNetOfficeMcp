@@ -2,9 +2,27 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Session artifacts (harnesses, scratch projects) must not be compiled into the server. -->
+    <Compile Remove="session-state\**" />
+    <None Remove="session-state\**" />
+  </ItemGroup>
+
+
+  <ItemGroup>
+    <!-- Local-copy PIAs (Excel + office + VBE). ExcludeAssets=build disables the package's
+         forced type embedding: embedded interop types cannot appear in public API signatures (CS1769). -->
+    <PackageReference Include="DocumentFormat.OpenXml" Version="3.5.1" />
+    <PackageReference Include="ExcelDna.Interop" Version="16.0.0" ExcludeAssets="build" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.15" />
+    <PackageReference Include="ModelContextProtocol" Version="2.4.1" />
+  </ItemGroup>
+
+
 
 </Project>

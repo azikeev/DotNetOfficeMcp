@@ -361,3 +361,6 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# Copilot session artifacts (memory, test harnesses, scratch projects)
+session-state/
