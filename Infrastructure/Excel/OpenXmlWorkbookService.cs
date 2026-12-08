@@ -12,7 +12,7 @@ namespace OfficeDotNetMCP.Infrastructure.Excel;
 /// Strings starting with '=' are written as formulas; the workbook is marked for
 /// full recalculation on load so Excel computes them when the file is opened.
 /// </summary>
-public sealed class OpenXmlWorkbookService(PathGuard paths)
+public sealed partial class OpenXmlWorkbookService(PathGuard paths)
 {
     public string CreateWorkbook(string path, IReadOnlyList<SheetSeed>? sheets = null)
     {

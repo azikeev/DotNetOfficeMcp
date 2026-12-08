@@ -13,7 +13,7 @@ namespace OfficeDotNetMCP.Infrastructure.Excel;
 /// and shown to the user immediately. Every COM call runs on the STA dispatcher and every
 /// acquired RCW is released before returning (releasing an RCW does not close the workbook).
 /// </summary>
-public sealed class ExcelLiveService(ComDispatcher com, ExcelAppManager apps, PathGuard paths)
+public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager apps, PathGuard paths)
 {
     public Task<WorkbookInfo[]> ListWorkbooksAsync(CancellationToken cancellationToken = default) =>
         com.InvokeAsync(() =>
@@ -105,7 +105,7 @@ public sealed class ExcelLiveService(ComDispatcher com, ExcelAppManager apps, Pa
             }
         }, cancellationToken);
 
-    public Task<string> WriteRangeAsync(string workbook, string sheet, string startCell, JsonElement[][] values, CancellationToken cancellationToken = default)
+    public Task<string> WriteRangeAsync(string workbook, string sheet, string startCell, JsonElement[][] values, bool formula2 = false, CancellationToken cancellationToken = default)
     {
         var grid = JsonCell.ToGrid(values);
         var start = CellRef.Parse(startCell);
@@ -122,8 +122,17 @@ public sealed class ExcelLiveService(ComDispatcher com, ExcelAppManager apps, Pa
                 ws = GetWorksheet(wb, sheet);
                 anchor = ws.Range[start.Address];
                 target = anchor.Resize[grid.GetLength(0), grid.GetLength(1)];
-                // Assigning "=..." strings via Value2 makes Excel treat them as formulas.
-                target.Value2 = grid;
+                if (formula2)
+                {
+                    // Formula2 writes modern dynamic-array formulas without implicit-intersection '@'.
+                    target.Formula2 = grid;
+                }
+                else
+                {
+                    // Assigning "=..." strings via Value2 makes Excel treat them as formulas.
+                    target.Value2 = grid;
+                }
+
                 return (string)target.Address[false, false];
             }
             finally

@@ -19,6 +19,8 @@ public enum OfficeErrorCode
     SheetNotFound,
     FileAlreadyExists,
     WorkbookNeverSaved,
+    InvalidName,
+    NameNotFound,
 }
 
 /// <summary>
@@ -108,4 +110,14 @@ public sealed class OfficeMcpException : McpException
         OfficeErrorCode.WorkbookNeverSaved,
         $"Книга '{workbook}' ещё ни разу не сохранялась на диск.",
         "Сохраните её в Excel вручную или создайте файл через excel_file_create_workbook.");
+
+    public static OfficeMcpException InvalidName(string name, string reason) => new(
+        OfficeErrorCode.InvalidName,
+        $"Некорректное имя '{name}': {reason}.",
+        "Имя: буквы/цифры/._\\, начинается с буквы или _, не похоже на ссылку A1/R1C1, без пробелов.");
+
+    public static OfficeMcpException NameNotFound(string name) => new(
+        OfficeErrorCode.NameNotFound,
+        $"Имя '{name}' не найдено среди именованных диапазонов книги.",
+        "Получите список имён через excel_file_list_names или excel_live_list_names.");
 }

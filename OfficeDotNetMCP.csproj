@@ -13,6 +13,11 @@
     <None Remove="session-state\**" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="session-state\checkpoints\002-stage3-complete.md" />
+    <None Include="session-state\checkpoints\index.md" />
+  </ItemGroup>
+
 
   <ItemGroup>
     <!-- Local-copy PIAs (Excel + office + VBE). ExcludeAssets=build disables the package's

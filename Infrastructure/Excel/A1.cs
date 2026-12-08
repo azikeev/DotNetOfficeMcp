@@ -37,6 +37,46 @@ public readonly partial record struct CellRef(int Row, int Column)
         return new CellRef(row, column);
     }
 
+    public static bool TryParse(string text, out CellRef result)
+    {
+        try
+        {
+            result = Parse(text);
+            return true;
+        }
+        catch (OfficeMcpException)
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    [GeneratedRegex(@"^\$?([A-Za-z]{1,3})$", RegexOptions.CultureInvariant)]
+    private static partial Regex ColumnPattern();
+
+    /// <summary>Parses a column letter ('A'..'XFD', optional '$') into a 1-based column index.</summary>
+    public static int ParseColumn(string text)
+    {
+        var match = ColumnPattern().Match(text?.Trim() ?? "");
+        if (!match.Success)
+        {
+            throw OfficeMcpException.InvalidRange(text ?? "", "ожидается буква столбца, например 'B'");
+        }
+
+        var column = 0;
+        foreach (var ch in match.Groups[1].Value.ToUpperInvariant())
+        {
+            column = column * 26 + (ch - 'A' + 1);
+        }
+
+        if (column > MaxColumn)
+        {
+            throw OfficeMcpException.InvalidRange(text!, "столбец за пределами листа Excel");
+        }
+
+        return column;
+    }
+
     public static string ColumnName(int column)
     {
         if (column is < 1 or > MaxColumn)

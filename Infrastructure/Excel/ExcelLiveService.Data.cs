@@ -1,0 +1,539 @@
+using OfficeDotNetMCP.Infrastructure.Com;
+using OfficeDotNetMCP.Infrastructure.Office;
+using ExcelInterop = Microsoft.Office.Interop.Excel;
+using ExcelRange = Microsoft.Office.Interop.Excel.Range;
+using ExcelWorksheet = Microsoft.Office.Interop.Excel.Worksheet;
+using static OfficeDotNetMCP.Infrastructure.Excel.CellText;
+
+namespace OfficeDotNetMCP.Infrastructure.Excel;
+
+/// <summary>
+/// Stage 3.3: data operations in live mode. Find/replace use Range.Find/FindNext; copy/paste
+/// use the clipboard transiently (cleared afterwards); sort/filter/remove-duplicates are live-only.
+/// </summary>
+public sealed partial class ExcelLiveService
+{
+    private const int MaxFindResults = 1000;
+
+    public Task<FindResult> FindAsync(string workbook, string? sheet, string query, string lookIn = "values", bool matchCase = false, bool matchEntireCell = false, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(query))
+        {
+            throw OfficeMcpException.InvalidData("строка поиска пуста");
+        }
+
+        var inFormulas = ParseLookIn(lookIn);
+        return com.InvokeAsync(() =>
+        {
+            var wb = AcquireWorkbook(workbook);
+            var worksheets = GetWorksheets(wb, sheet);
+            try
+            {
+                var matches = new List<FindMatch>();
+                foreach (var ws in worksheets)
+                {
+                    foreach (var address in FindAddresses(ws, query, inFormulas, matchCase, matchEntireCell))
+                    {
+                        ExcelRange? cell = null;
+                        try
+                        {
+                            cell = ws.Range[address];
+                            var value = ConvertScalar(cell.Value2);
+                            var formula = cell.Formula as string;
+                            matches.Add(new FindMatch(ws.Name, address, value, formula is not null && formula.StartsWith('=') ? formula : null));
+                            if (matches.Count >= MaxFindResults)
+                            {
+                                return new FindResult(matches.ToArray(), true);
+                            }
+                        }
+                        finally
+                        {
+                            ComRelease.Release(cell);
+                        }
+                    }
+                }
+
+                return new FindResult(matches.ToArray(), false);
+            }
+            finally
+            {
+                ComRelease.Release(worksheets.ToArray());
+                ComRelease.Release(wb);
+            }
+        }, cancellationToken);
+    }
+
+    public Task<ReplaceResult> ReplaceAsync(string workbook, string? sheet, string find, string replacement, string lookIn = "formulas", bool matchCase = false, bool matchEntireCell = false, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(find))
+        {
+            throw OfficeMcpException.InvalidData("строка поиска пуста");
+        }
+
+        var inFormulas = ParseLookIn(lookIn);
+        var comparison = matchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        return com.InvokeAsync(() =>
+        {
+            var wb = AcquireWorkbook(workbook);
+            var worksheets = GetWorksheets(wb, sheet);
+            try
+            {
+                var count = 0;
+                var cells = new List<string>();
+                var truncated = false;
+                foreach (var ws in worksheets)
+                {
+                    foreach (var address in FindAddresses(ws, find, inFormulas, matchCase, matchEntireCell))
+                    {
+                        ExcelRange? cell = null;
+                        try
+                        {
+                            cell = ws.Range[address];
+                            var value = ConvertScalar(cell.Value2);
+                            var formula = cell.Formula as string;
+                            formula = formula is not null && formula.StartsWith('=') ? formula : null;
+                            var text = SearchText(value, formula, inFormulas);
+                            if (text is null)
+                            {
+                                continue;
+                            }
+
+                            var newText = matchEntireCell ? replacement : text.Replace(find, replacement, comparison);
+                            var content = ToCellContent(newText);
+                            if (content is string s && s.StartsWith('='))
+                            {
+                                cell.Formula = s;
+                            }
+                            else
+                            {
+                                cell.Value2 = content;
+                            }
+
+                            count++;
+                            if (cells.Count < MaxFindResults)
+                            {
+                                cells.Add($"{ws.Name}!{address}");
+                            }
+                            else
+                            {
+                                truncated = true;
+                            }
+                        }
+                        finally
+                        {
+                            ComRelease.Release(cell);
+                        }
+                    }
+                }
+
+                return new ReplaceResult(count, cells.ToArray(), truncated);
+            }
+            finally
+            {
+                ComRelease.Release(worksheets.ToArray());
+                ComRelease.Release(wb);
+            }
+        }, cancellationToken);
+    }
+
+    public Task<string> CopyRangeAsync(string workbook, string sheet, string source, string destination, string? destSheet = null, CancellationToken cancellationToken = default) =>
+        com.InvokeAsync(() =>
+        {
+            var sourceBounds = RangeRef.Parse(source);
+            var destStart = RangeRef.Parse(destination).Start;
+            var destBounds = RangeRef.FromDimensions(destStart, sourceBounds.RowCount, sourceBounds.ColumnCount);
+
+            var wb = AcquireWorkbook(workbook);
+            ExcelWorksheet? ws = null;
+            ExcelWorksheet? destWs = null;
+            ExcelRange? src = null;
+            ExcelRange? dest = null;
+            try
+            {
+                ws = GetWorksheet(wb, sheet);
+                destWs = destSheet is null ? ws : GetWorksheet(wb, destSheet);
+                src = ws.Range[sourceBounds.Address];
+                dest = destWs.Range[destStart.Address];
+                src.Copy(dest);
+                return destBounds.Address;
+            }
+            finally
+            {
+                ComRelease.Release(dest, src);
+                if (!ReferenceEquals(destWs, ws))
+                {
+                    ComRelease.Release(destWs);
+                }
+
+                ComRelease.Release(ws, wb);
+            }
+        }, cancellationToken);
+
+    public Task<string> PasteSpecialAsync(string workbook, string sheet, string source, string destination, string paste = "all", bool transpose = false, string? destSheet = null, CancellationToken cancellationToken = default)
+    {
+        var pasteType = ParsePasteType(paste);
+        return com.InvokeAsync(() =>
+        {
+            var sourceBounds = RangeRef.Parse(source);
+            var destStart = RangeRef.Parse(destination).Start;
+            var rows = transpose ? sourceBounds.ColumnCount : sourceBounds.RowCount;
+            var columns = transpose ? sourceBounds.RowCount : sourceBounds.ColumnCount;
+            var destBounds = RangeRef.FromDimensions(destStart, rows, columns);
+
+            var wb = AcquireWorkbook(workbook);
+            ExcelWorksheet? ws = null;
+            ExcelWorksheet? destWs = null;
+            ExcelRange? src = null;
+            ExcelRange? dest = null;
+            try
+            {
+                ws = GetWorksheet(wb, sheet);
+                destWs = destSheet is null ? ws : GetWorksheet(wb, destSheet);
+                src = ws.Range[sourceBounds.Address];
+                dest = destWs.Range[destStart.Address];
+                src.Copy();
+                dest.PasteSpecial(pasteType, ExcelInterop.XlPasteSpecialOperation.xlPasteSpecialOperationNone, false, transpose);
+                var app = apps.TryGetRunningApplication();
+                if (app is not null)
+                {
+                    app.CutCopyMode = (ExcelInterop.XlCutCopyMode)0; // clear the marching-ants clipboard (app RCW is manager-owned)
+                }
+
+                return destBounds.Address;
+            }
+            finally
+            {
+                ComRelease.Release(dest, src);
+                if (!ReferenceEquals(destWs, ws))
+                {
+                    ComRelease.Release(destWs);
+                }
+
+                ComRelease.Release(ws, wb);
+            }
+        }, cancellationToken);
+    }
+
+    public Task<string> ClearRangeAsync(string workbook, string sheet, string range, string mode = "contents", CancellationToken cancellationToken = default)
+    {
+        var bounds = RangeRef.Parse(range);
+        var clearMode = ParseClearMode(mode);
+        return com.InvokeAsync(() =>
+        {
+            var wb = AcquireWorkbook(workbook);
+            ExcelWorksheet? ws = null;
+            ExcelRange? rng = null;
+            try
+            {
+                ws = GetWorksheet(wb, sheet);
+                rng = ws.Range[bounds.Address];
+                switch (clearMode)
+                {
+                    case "all":
+                        rng.Clear();
+                        break;
+                    case "formats":
+                        rng.ClearFormats();
+                        break;
+                    default:
+                        rng.ClearContents();
+                        break;
+                }
+
+                return bounds.Address;
+            }
+            finally
+            {
+                ComRelease.Release(rng, ws, wb);
+            }
+        }, cancellationToken);
+    }
+
+    public Task<string> SortAsync(string workbook, string sheet, string range, IReadOnlyList<SortKey> keys, bool hasHeader = false, CancellationToken cancellationToken = default)
+    {
+        if (keys is null || keys.Count == 0)
+        {
+            throw OfficeMcpException.InvalidData("нужен хотя бы один ключ сортировки");
+        }
+
+        var bounds = RangeRef.Parse(range);
+        return com.InvokeAsync(() =>
+        {
+            var wb = AcquireWorkbook(workbook);
+            ExcelWorksheet? ws = null;
+            ExcelRange? rng = null;
+            ExcelInterop.Sort? sort = null;
+            ExcelInterop.SortFields? fields = null;
+            try
+            {
+                ws = GetWorksheet(wb, sheet);
+                rng = ws.Range[bounds.Address];
+                sort = ws.Sort;
+                fields = sort.SortFields;
+                fields.Clear();
+                foreach (var key in keys)
+                {
+                    var column = CellRef.ParseColumn(key.Column);
+                    if (column < bounds.Start.Column || column > bounds.End.Column)
+                    {
+                        throw OfficeMcpException.InvalidData($"ключ сортировки '{key.Column}' вне диапазона {bounds.Address}");
+                    }
+
+                    var band = $"{key.Column}{bounds.Start.Row}:{key.Column}{bounds.End.Row}";
+                    ExcelRange? keyRange = null;
+                    ExcelInterop.SortField? field = null;
+                    try
+                    {
+                        keyRange = ws.Range[band];
+                        field = fields.Add(keyRange, ExcelInterop.XlSortOn.xlSortOnValues,
+                            key.Ascending ? ExcelInterop.XlSortOrder.xlAscending : ExcelInterop.XlSortOrder.xlDescending);
+                    }
+                    finally
+                    {
+                        ComRelease.Release(field, keyRange);
+                    }
+                }
+
+                sort.SetRange(rng);
+                sort.Header = hasHeader ? ExcelInterop.XlYesNoGuess.xlYes : ExcelInterop.XlYesNoGuess.xlNo;
+                sort.MatchCase = false;
+                sort.Apply();
+                return bounds.Address;
+            }
+            finally
+            {
+                ComRelease.Release(fields, sort, rng, ws, wb);
+            }
+        }, cancellationToken);
+    }
+
+    public Task<FilterResult> FilterAsync(string workbook, string sheet, string range, string? column = null, string? criteria1 = null, string? criteria2 = null, string op = "and", bool clear = false, CancellationToken cancellationToken = default)
+    {
+        var bounds = RangeRef.Parse(range);
+        return com.InvokeAsync(() =>
+        {
+            var wb = AcquireWorkbook(workbook);
+            ExcelWorksheet? ws = null;
+            ExcelRange? rng = null;
+            try
+            {
+                ws = GetWorksheet(wb, sheet);
+                if (clear)
+                {
+                    if (ws.AutoFilterMode)
+                    {
+                        ws.AutoFilterMode = false;
+                    }
+
+                    return new FilterResult(sheet, false, false, null);
+                }
+
+                rng = ws.Range[bounds.Address];
+                if (column is not null && criteria1 is not null)
+                {
+                    var field = CellRef.ParseColumn(column) - bounds.Start.Column + 1;
+                    if (field < 1 || field > bounds.ColumnCount)
+                    {
+                        throw OfficeMcpException.InvalidData($"столбец фильтра '{column}' вне диапазона {bounds.Address}");
+                    }
+
+                    var operatorValue = string.Equals(op, "or", StringComparison.OrdinalIgnoreCase)
+                        ? ExcelInterop.XlAutoFilterOperator.xlOr
+                        : ExcelInterop.XlAutoFilterOperator.xlAnd;
+                    rng.AutoFilter(field, criteria1, operatorValue, criteria2 ?? Type.Missing);
+                }
+                else if (!ws.AutoFilterMode)
+                {
+                    // Field=1 with no criteria enables the dropdowns without filtering rows.
+                    rng.AutoFilter(1, Type.Missing, ExcelInterop.XlAutoFilterOperator.xlAnd, Type.Missing, true);
+                }
+
+                return DescribeFilter(ws, sheet);
+            }
+            finally
+            {
+                ComRelease.Release(rng, ws, wb);
+            }
+        }, cancellationToken);
+    }
+
+    public Task<RemoveDuplicatesResult> RemoveDuplicatesAsync(string workbook, string sheet, string range, IReadOnlyList<string> columns, bool hasHeader = false, CancellationToken cancellationToken = default)
+    {
+        if (columns is null || columns.Count == 0)
+        {
+            throw OfficeMcpException.InvalidData("нужен хотя бы один столбец для поиска дубликатов");
+        }
+
+        var bounds = RangeRef.Parse(range);
+        return com.InvokeAsync(() =>
+        {
+            var wb = AcquireWorkbook(workbook);
+            ExcelWorksheet? ws = null;
+            ExcelRange? rng = null;
+            try
+            {
+                ws = GetWorksheet(wb, sheet);
+                rng = ws.Range[bounds.Address];
+                var fields = new object[columns.Count];
+                for (var i = 0; i < columns.Count; i++)
+                {
+                    var field = CellRef.ParseColumn(columns[i]) - bounds.Start.Column + 1;
+                    if (field < 1 || field > bounds.ColumnCount)
+                    {
+                        throw OfficeMcpException.InvalidData($"столбец '{columns[i]}' вне диапазона {bounds.Address}");
+                    }
+
+                    fields[i] = field;
+                }
+
+                var firstColumn = $"{CellRef.ColumnName(bounds.Start.Column)}{bounds.Start.Row}:{CellRef.ColumnName(bounds.Start.Column)}{bounds.End.Row}";
+                var before = CountNonEmpty(ws, firstColumn, hasHeader);
+                rng.RemoveDuplicates(fields, hasHeader ? ExcelInterop.XlYesNoGuess.xlYes : ExcelInterop.XlYesNoGuess.xlNo);
+                var after = CountNonEmpty(ws, firstColumn, hasHeader);
+                return new RemoveDuplicatesResult(before - after, after);
+            }
+            finally
+            {
+                ComRelease.Release(rng, ws, wb);
+            }
+        }, cancellationToken);
+    }
+
+    /// <summary>Collects matching cell addresses via Find/FindNext, stopping when the search wraps around.</summary>
+    private static List<string> FindAddresses(ExcelWorksheet ws, string query, bool inFormulas, bool matchCase, bool whole)
+    {
+        var result = new List<string>();
+        ExcelRange? used = null;
+        ExcelRange? found = null;
+        try
+        {
+            used = ws.UsedRange;
+            found = used.Find(query,
+                LookIn: inFormulas ? ExcelInterop.XlFindLookIn.xlFormulas : ExcelInterop.XlFindLookIn.xlValues,
+                LookAt: whole ? ExcelInterop.XlLookAt.xlWhole : ExcelInterop.XlLookAt.xlPart,
+                SearchOrder: ExcelInterop.XlSearchOrder.xlByRows,
+                SearchDirection: ExcelInterop.XlSearchDirection.xlNext,
+                MatchCase: matchCase);
+            if (found is null)
+            {
+                return result;
+            }
+
+            var first = (string)found.Address[false, false];
+            var guard = 0;
+            while (found is not null)
+            {
+                result.Add((string)found.Address[false, false]);
+                var next = used.FindNext(found);
+                ComRelease.Release(found);
+                found = next;
+                if (found is not null && ((string)found.Address[false, false] == first || ++guard > 1_000_000))
+                {
+                    ComRelease.Release(found);
+                    found = null;
+                }
+            }
+        }
+        finally
+        {
+            ComRelease.Release(found, used);
+        }
+
+        return result;
+    }
+
+    private static FilterResult DescribeFilter(ExcelWorksheet ws, string sheet)
+    {
+        if (!ws.AutoFilterMode)
+        {
+            return new FilterResult(sheet, false, false, null);
+        }
+
+        ExcelInterop.AutoFilter? autoFilter = null;
+        ExcelRange? filterRange = null;
+        ExcelInterop.Filters? filters = null;
+        try
+        {
+            autoFilter = ws.AutoFilter;
+            filterRange = autoFilter.Range;
+            var address = (string)filterRange.Address[false, false];
+            filters = autoFilter.Filters;
+            var filtered = false;
+            for (var i = 1; i <= filters.Count; i++)
+            {
+                ExcelInterop.Filter? filter = null;
+                try
+                {
+                    filter = filters[i];
+                    if (filter.On)
+                    {
+                        filtered = true;
+                    }
+                }
+                finally
+                {
+                    ComRelease.Release(filter);
+                }
+            }
+
+            return new FilterResult(sheet, true, filtered, address);
+        }
+        finally
+        {
+            ComRelease.Release(filters, filterRange, autoFilter);
+        }
+    }
+
+    private static int CountNonEmpty(ExcelWorksheet ws, string columnBand, bool hasHeader)
+    {
+        ExcelRange? rng = null;
+        try
+        {
+            rng = ws.Range[columnBand];
+            var raw = rng.Value2;
+            var count = 0;
+            if (raw is object[,] array)
+            {
+                for (var r = 1; r <= array.GetLength(0); r++)
+                {
+                    if (hasHeader && r == 1)
+                    {
+                        continue;
+                    }
+
+                    if (array[r, 1] is not null)
+                    {
+                        count++;
+                    }
+                }
+            }
+            else if (!hasHeader && raw is not null)
+            {
+                count = 1;
+            }
+
+            return count;
+        }
+        finally
+        {
+            ComRelease.Release(rng);
+        }
+    }
+
+    private static ExcelInterop.XlPasteType ParsePasteType(string paste) => paste?.ToLowerInvariant() switch
+    {
+        "all" or null or "" => ExcelInterop.XlPasteType.xlPasteAll,
+        "values" => ExcelInterop.XlPasteType.xlPasteValues,
+        "formulas" => ExcelInterop.XlPasteType.xlPasteFormulas,
+        "formats" => ExcelInterop.XlPasteType.xlPasteFormats,
+        _ => throw OfficeMcpException.InvalidData($"paste должен быть 'all', 'values', 'formulas' или 'formats', получено '{paste}'"),
+    };
+
+    private static string ParseClearMode(string mode) => mode?.ToLowerInvariant() switch
+    {
+        "contents" or null or "" => "contents",
+        "formats" => "formats",
+        "all" => "all",
+        _ => throw OfficeMcpException.InvalidData($"mode должен быть 'contents', 'formats' или 'all', получено '{mode}'"),
+    };
+}

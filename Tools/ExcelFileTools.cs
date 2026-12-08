@@ -10,7 +10,7 @@ namespace OfficeDotNetMCP.Tools;
 /// If the file is locked by an open Excel workbook, errors direct the agent to excel_live_*.
 /// </summary>
 [McpServerToolType]
-public sealed class ExcelFileTools(OpenXmlWorkbookService workbooks)
+public sealed partial class ExcelFileTools(OpenXmlWorkbookService workbooks)
 {
     [McpServerTool(Name = "excel_file_create_workbook", Idempotent = false)]
     [Description("Create a new .xlsx workbook on disk without Excel. Fails if the file already exists. " +
@@ -71,4 +71,40 @@ public sealed class ExcelFileTools(OpenXmlWorkbookService workbooks)
         [Description("Path of the .xlsx file")] string path,
         [Description("Worksheet name")] string sheet) =>
         new { path, sheet, usedRange = workbooks.GetUsedRange(path, sheet) };
+
+    [McpServerTool(Name = "excel_file_get_formulas", ReadOnly = true, Idempotent = true)]
+    [Description("Get all formula cells of a sheet (or the whole workbook when sheet is omitted) from an .xlsx file " +
+                 "on disk: address, formula text and cached value (may be null until opened in Excel; no calculation " +
+                 "in file mode - use excel_live_get_formulas for current values).")]
+    public FormulaCell[] GetFormulas(
+        [Description("Path of the .xlsx file")] string path,
+        [Description("Worksheet name; omit for all sheets")] string? sheet = null) =>
+        workbooks.GetFormulas(path, sheet);
+
+    [McpServerTool(Name = "excel_file_list_names", ReadOnly = true, Idempotent = true)]
+    [Description("List defined names of an .xlsx file on disk: name, reference ('=...') and scope (null = workbook, otherwise sheet name).")]
+    public NamedRange[] ListNames(
+        [Description("Path of the .xlsx file")] string path) =>
+        workbooks.ListNames(path);
+
+    [McpServerTool(Name = "excel_file_define_name", Idempotent = true)]
+    [Description("Define (or overwrite) a named range in an .xlsx file on disk, e.g. name='Sales', refersTo='Sheet1!$A$1:$A$10'. " +
+                 "Names make formulas readable: '=SUM(Sales)'. Fails if the file is locked by Excel (use excel_live_* instead).")]
+    public NamedRange DefineName(
+        [Description("Path of the .xlsx file")] string path,
+        [Description("Name to define (letters/digits/._\\, not cell-like)")] string name,
+        [Description("Reference, e.g. 'Sheet1!$A$1:$A$10' or '=Sheet1!$A$1'")] string refersTo,
+        [Description("Scope the name to this sheet; omit for workbook scope")] string? sheet = null) =>
+        workbooks.DefineName(path, name, refersTo, sheet);
+
+    [McpServerTool(Name = "excel_file_delete_name", Destructive = true, Idempotent = true)]
+    [Description("Delete a defined name from an .xlsx file on disk. Formulas using it will show #NAME? when opened in Excel.")]
+    public object DeleteName(
+        [Description("Path of the .xlsx file")] string path,
+        [Description("Name to delete")] string name,
+        [Description("Sheet scope of the name; omit for workbook scope")] string? sheet = null)
+    {
+        workbooks.DeleteName(path, name, sheet);
+        return new { path, name, deleted = true };
+    }
 }
