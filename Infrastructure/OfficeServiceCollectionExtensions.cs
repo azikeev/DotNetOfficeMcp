@@ -13,12 +13,22 @@ public static class OfficeServiceCollectionExtensions
     /// in reverse registration order, so ExcelAppManager releases COM before ComDispatcher stops.
     /// </summary>
     public static IServiceCollection AddOfficeInfrastructure(this IServiceCollection services)
+        => services.AddOfficeInfrastructure(["excel"]);
+
+    /// <summary>
+    /// Registers infrastructure only for the enabled apps, so a server without Excel
+    /// never starts the COM dispatcher thread.
+    /// </summary>
+    public static IServiceCollection AddOfficeInfrastructure(this IServiceCollection services, IReadOnlyCollection<string> apps)
     {
-        services.AddSingleton<ComDispatcher>();
-        services.AddSingleton<ExcelAppManager>();
         services.AddSingleton(PathGuard.FromEnvironment());
-        services.AddSingleton<OpenXmlWorkbookService>();
-        services.AddSingleton<ExcelLiveService>();
+        if (apps.Contains("excel"))
+        {
+            services.AddSingleton<ComDispatcher>();
+            services.AddSingleton<ExcelAppManager>();
+            services.AddSingleton<OpenXmlWorkbookService>();
+            services.AddSingleton<ExcelLiveService>();
+        }
         return services;
     }
 }

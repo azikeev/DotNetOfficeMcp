@@ -127,16 +127,21 @@ dotnet run
 
 Сервер общается по JSON-RPC через stdin/stdout (stdout — только протокол, логи — в stderr).
 
+### Выбор приложений: `--apps`
+
+Один exe может работать как несколько отдельных MCP-серверов: флаг `--apps` выбирает, какие группы инструментов зарегистрированы (через запятую, без пробелов). По умолчанию — `excel`. Неизвестное имя приложения — ошибка при старте. Каждое приложение подключается в клиенте отдельной записью, чтобы агент получал только нужный ему набор инструментов (Word/PowerPoint/почта появятся на следующих этапах).
+
 ## Подключение к MCP-клиенту
 
-Пример конфигурации (`mcp.json` / Claude Desktop):
+Пример конфигурации (`mcp.json` / Claude Desktop) — запись на приложение:
 
 ```json
 {
   "servers": {
-    "office-dotnet-mcp": {
+    "office-excel": {
       "type": "stdio",
-      "command": "D:\\Projects\\C#\\OfficeDotNetMCP\\bin\\Debug\\net10.0-windows\\OfficeDotNetMCP.exe"
+      "command": "D:\\Projects\\C#\\OfficeDotNetMCP\\bin\\Debug\\net10.0-windows\\OfficeDotNetMCP.exe",
+      "args": ["--apps", "excel"]
     }
   }
 }
