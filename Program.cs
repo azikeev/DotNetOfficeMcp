@@ -4,7 +4,13 @@ using Microsoft.Extensions.Logging;
 using OfficeDotNetMCP.Infrastructure;
 using OfficeDotNetMCP.Tools;
 
-var builder = Host.CreateApplicationBuilder(args);
+// Content root = exe directory, so appsettings.json next to the server is picked up
+// regardless of the working directory the MCP client launches it from.
+var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+{
+    Args = args,
+    ContentRootPath = AppContext.BaseDirectory,
+});
 
 // stdout is reserved for JSON-RPC (stdio transport); all logs must go to stderr.
 builder.Logging.AddConsole(options => options.LogToStandardErrorThreshold = LogLevel.Trace);
@@ -25,28 +31,45 @@ if (apps.Length == 0 || unknownApps.Length > 0)
     return 1;
 }
 
+// Tool-level configuration: 'tools' (allow) and 'exclude-tools' (deny) accept
+// comma-separated case-insensitive patterns with '*' wildcards, e.g. "excel_file_*,ping".
+// Sources: --tools/--exclude-tools args, DOTNET_ env vars, appsettings.json next to the exe.
+var toolFilter = new McpToolFilter(
+    builder.Configuration["tools"],
+    builder.Configuration["exclude-tools"] ?? builder.Configuration["excludeTools"]);
+
 var mcp = builder.Services
     .AddMcpServer(options =>
     {
         options.ServerInfo = new() { Name = "office-dotnet-mcp", Version = "0.1.0" };
     })
-    .WithStdioServerTransport()
-    // IEnumerable<Type> overload: a bare typeof() argument binds to the generic
-    // instance overload WithTools<T>(T instance) and silently registers nothing.
-    .WithTools([typeof(ServerTools)]);
+    .WithStdioServerTransport();
 
+var toolCount = mcp.WithFilteredTools(typeof(ServerTools), toolFilter);
 foreach (var app in apps)
 {
     switch (app)
     {
         case "excel":
-            mcp.WithTools<ExcelFileTools>().WithTools<ExcelLiveTools>();
+            toolCount += mcp.WithFilteredTools(typeof(ExcelFileTools), toolFilter);
+            toolCount += mcp.WithFilteredTools(typeof(ExcelLiveTools), toolFilter);
             break;
     }
 }
 
 builder.Services.AddOfficeInfrastructure(apps);
 
-await Console.Error.WriteLineAsync($"office-dotnet-mcp starting; apps: {string.Join(", ", apps)}");
+foreach (var pattern in toolFilter.UnusedPatterns)
+{
+    await Console.Error.WriteLineAsync($"Warning: tool pattern '{pattern}' matched no registered tool.");
+}
+if (toolCount == 0)
+{
+    await Console.Error.WriteLineAsync(
+        "Tool configuration resulted in 0 tools; check 'tools'/'exclude-tools' (or --tools/--exclude-tools).");
+    return 1;
+}
+
+await Console.Error.WriteLineAsync($"office-dotnet-mcp starting; apps: {string.Join(", ", apps)}; tools: {toolCount}");
 await builder.Build().RunAsync();
 return 0;
