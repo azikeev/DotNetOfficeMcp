@@ -21,6 +21,12 @@ public enum OfficeErrorCode
     WorkbookNeverSaved,
     InvalidName,
     NameNotFound,
+    WordNotInstalled,
+    WordLaunchFailed,
+    WordNotRunning,
+    DocumentNotOpen,
+    FileLockedByWord,
+    DocumentNeverSaved,
 }
 
 /// <summary>
@@ -120,4 +126,45 @@ public sealed class OfficeMcpException : McpException
         OfficeErrorCode.NameNotFound,
         $"Имя '{name}' не найдено среди именованных диапазонов книги.",
         "Получите список имён через excel_file_list_names или excel_live_list_names.");
+
+    public static OfficeMcpException WordNotInstalled() => new(
+        OfficeErrorCode.WordNotInstalled,
+        "Word не установлен на этом компьютере: живые операции (word_live_*) недоступны.",
+        "Используйте файловые инструменты word_file_* — они работают без установленного Office.");
+
+    public static OfficeMcpException WordLaunchFailed(Exception inner) => new(
+        OfficeErrorCode.WordLaunchFailed,
+        "Не удалось запустить Word через COM.",
+        "Проверьте установку Office; для работы без Word используйте word_file_*.",
+        inner);
+
+    public static OfficeMcpException WordNotRunning() => new(
+        OfficeErrorCode.WordNotRunning,
+        "Word не запущен: нет открытых документов.",
+        "Откройте документ через word_live_open_document или используйте word_file_*.");
+
+    public static OfficeMcpException DocumentNotOpen(string document) => new(
+        OfficeErrorCode.DocumentNotOpen,
+        $"Документ '{document}' не открыт в Word.",
+        "Откройте его через word_live_open_document или используйте word_file_* для файла на диске.");
+
+    public static OfficeMcpException FileLockedByWord(string path) => new(
+        OfficeErrorCode.FileLockedByWord,
+        $"Файл '{path}' заблокирован другим процессом (вероятно, открыт в Word).",
+        "Используйте живые инструменты word_live_* для работы с открытым документом.");
+
+    public static OfficeMcpException DocumentNeverSaved(string document) => new(
+        OfficeErrorCode.DocumentNeverSaved,
+        $"Документ '{document}' ещё ни разу не сохранялся на диск.",
+        "Сохраните его в Word вручную или создайте файл через word_file_create_document.");
+
+    public static OfficeMcpException WordFileNotFound(string path) => new(
+        OfficeErrorCode.FileNotFound,
+        $"Файл '{path}' не найден.",
+        "Проверьте путь или создайте документ через word_file_create_document.");
+
+    public static OfficeMcpException WordFileAlreadyExists(string path) => new(
+        OfficeErrorCode.FileAlreadyExists,
+        $"Файл '{path}' уже существует.",
+        "Выберите другой путь или работайте с существующим файлом через word_file_read_text / word_live_open_document.");
 }

@@ -1,10 +1,10 @@
 using System.Globalization;
 using System.Text.Json;
-using OfficeDotNetMCP.Infrastructure.Office;
 
-namespace OfficeDotNetMCP.Infrastructure.Excel;
+namespace OfficeDotNetMCP.Infrastructure.Office;
 
-/// <summary>Shared helpers for workbook metadata (stage 3.6): value normalization and JSON conversion.</summary>
+/// <summary>Shared helpers for document metadata (Excel stage 3.6, Word stage 4.5):
+/// value normalization and JSON conversion for core/app/custom properties.</summary>
 internal static class DocumentPropertyValues
 {
     public static string? NormalizeString(string? value) => string.IsNullOrEmpty(value) ? null : value;

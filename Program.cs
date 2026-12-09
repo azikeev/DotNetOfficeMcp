@@ -17,7 +17,7 @@ builder.Logging.AddConsole(options => options.LogToStandardErrorThreshold = LogL
 
 // One exe can serve several Office apps as separate MCP servers: --apps selects
 // which tool groups are registered (e.g. one mcp.json entry per app). Default: excel.
-string[] knownApps = ["excel"];
+string[] knownApps = ["excel", "word"];
 var apps = (builder.Configuration["apps"] ?? "excel")
     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
     .Select(a => a.ToLowerInvariant())
@@ -53,6 +53,10 @@ foreach (var app in apps)
         case "excel":
             toolCount += mcp.WithFilteredTools(typeof(ExcelFileTools), toolFilter);
             toolCount += mcp.WithFilteredTools(typeof(ExcelLiveTools), toolFilter);
+            break;
+        case "word":
+            toolCount += mcp.WithFilteredTools(typeof(WordFileTools), toolFilter);
+            toolCount += mcp.WithFilteredTools(typeof(WordLiveTools), toolFilter);
             break;
     }
 }
