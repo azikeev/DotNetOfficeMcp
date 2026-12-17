@@ -132,6 +132,16 @@ public sealed partial class OpenXmlWorkbookService
                     arrayIndex.EnsureWritable(new RangeRef(cellPos, cellPos));
                     var style = cell.StyleIndex?.Value;
                     var replacementCell = BuildCell(cell.CellReference.Value!, content);
+                    if (cell.CellFormula is { } original && replacementCell.CellFormula is { } edited
+                        && original.FormulaType?.Value == CellFormulaValues.Array)
+                    {
+                        // Only the expression changed. Keep the CSE definition and dynamic-array metadata.
+                        var definition = (CellFormula)original.CloneNode(true);
+                        definition.Text = edited.Text;
+                        replacementCell.CellFormula = definition;
+                        replacementCell.CellMetaIndex = cell.CellMetaIndex?.Value;
+                    }
+
                     if (style is { } styleValue)
                     {
                         replacementCell.StyleIndex = styleValue;
@@ -194,6 +204,7 @@ public sealed partial class OpenXmlWorkbookService
                             cell.StyleIndex = null;
                             break;
                         default: // contents
+                            if (cell.CellFormula is not null) cell.CellMetaIndex = null;
                             cell.CellFormula = null;
                             cell.CellValue = null;
                             cell.InlineString = null;
@@ -257,32 +268,37 @@ public sealed partial class OpenXmlWorkbookService
 
             // R20-08: a whole-group all/formulas copy transfers the array definition (formula + ref) to
             // the destination without stale caches; a partial group or a multi-cell array transpose is refused up front.
-            var destMasters = new Dictionary<CellRef, (string Formula, string Ref)>();
+            var destMasters = new Dictionary<CellRef, string>();
             var destOutputs = new HashSet<CellRef>();
             if (pasteMode is "all" or "formulas")
             {
                 foreach (var group in ArrayIndex.Build(sourcePart).Intersecting(sourceBounds))
                 {
+                    if (group.IsDataTable)
+                    {
+                        throw OfficeMcpException.InvalidData(
+                            $"таблица подстановки {group.Range.Address} требует Excel; скопируйте значения или используйте Live-режим");
+                    }
                     var covered = sourceBounds.Start.Row <= group.Range.Start.Row && sourceBounds.Start.Column <= group.Range.Start.Column
                         && sourceBounds.End.Row >= group.Range.End.Row && sourceBounds.End.Column >= group.Range.End.Column;
                     if (!covered)
                     {
                         throw OfficeMcpException.InvalidData(
-                            $"копирование затрагивает часть массива {group.Range.Address}; скопируйте группу целиком или используйте live-режим");
+                            $"копирование затрагивает часть массива {group.Range.Address}; скопируйте группу целиком или используйте Live-режим");
                     }
 
                     if (group.Range.Start == group.Range.End)
                     {
                         var target = Destination(group.Master.Row - sourceBounds.Start.Row,
                             group.Master.Column - sourceBounds.Start.Column);
-                        destMasters[target] = (group.Formula, target.Address);
+                        destMasters[target] = target.Address;
                         continue;
                     }
 
                     if (transpose)
                     {
                         throw OfficeMcpException.InvalidData(
-                            $"поворот массива {group.Range.Address} не поддерживается в файловом режиме; используйте live-режим");
+                            $"поворот массива {group.Range.Address} не поддерживается в файловом режиме; используйте Live-режим");
                     }
 
                     var dr = destStart.Row - sourceBounds.Start.Row;
@@ -297,7 +313,7 @@ public sealed partial class OpenXmlWorkbookService
                             var destPos = new CellRef(rr + dr, cc + dc);
                             if (rr == group.Master.Row && cc == group.Master.Column)
                             {
-                                destMasters[destPos] = (group.Formula, destRange.Address);
+                                destMasters[destPos] = destRange.Address;
                             }
                             else
                             {
@@ -352,19 +368,22 @@ public sealed partial class OpenXmlWorkbookService
                     if (pasteMode is "all" or "formulas" && src?.CellFormula is { } formula && string.IsNullOrEmpty(formula.Text))
                     {
                         throw OfficeMcpException.InvalidData(
-                            $"ячейка {sourceRef.Address}: формула без собственного текста (участник общей формулы) — файловое копирование не может её разрешить; используйте live-копирование или скопируйте ведущую ячейку группы");
+                            $"ячейка {sourceRef.Address}: формула без собственного текста (участник общей формулы) — файловое копирование не может её разрешить; используйте Live-копирование или скопируйте ведущую ячейку группы");
                     }
 
                     var style = pasteMode == "all" ? srcStyle : destCell?.StyleIndex?.Value;
 
                     // R20-08: the group master carries the array formula + translated ref, no cached result;
                     // every other output is cleared so no stale value survives under the new array.
-                    if (destMasters.TryGetValue(destRef, out var master))
+                    if (destMasters.TryGetValue(destRef, out var arrayRef))
                     {
-                        var masterCell = BuildCell(destRef.Address, "=" + master.Formula);
-                        masterCell.CellFormula!.FormulaType = CellFormulaValues.Array;
-                        masterCell.CellFormula.Reference = master.Ref;
-                        masterCell.CellValue = null;
+                        var definition = (CellFormula)src!.CellFormula!.CloneNode(true);
+                        definition.Reference = arrayRef;
+                        var masterCell = new Cell(definition)
+                        {
+                            CellReference = destRef.Address,
+                            CellMetaIndex = src.CellMetaIndex?.Value
+                        };
                         if (style is { } ms)
                         {
                             masterCell.StyleIndex = ms;
@@ -460,7 +479,7 @@ public sealed partial class OpenXmlWorkbookService
                 if (!masters.Contains(index))
                 {
                     throw OfficeMcpException.InvalidData(
-                        $"ячейка {address}: общая формула лишилась ведущей ячейки группы — файловая правка оставит файл повреждённым; отредактируйте группу целиком или используйте live-режим");
+                        $"ячейка {address}: общая формула лишилась ведущей ячейки группы — файловая правка оставит файл повреждённым; отредактируйте группу целиком или используйте Live-режим");
                 }
             }
         }

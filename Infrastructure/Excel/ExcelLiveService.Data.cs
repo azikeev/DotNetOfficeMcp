@@ -63,6 +63,62 @@ public sealed partial class ExcelLiveService
         }, cancellationToken);
     }
 
+    private enum FormulaMode { Scalar, LegacyArray, Dynamic, Skip }
+
+    private static FormulaMode ReplacementMode(ExcelRange cell, string address, bool inFormulas)
+    {
+        var hasArray = cell.HasArray is true;
+        bool spill;
+        try
+        {
+            spill = cell.HasSpill is true;
+        }
+        catch (System.Runtime.InteropServices.COMException ex) when
+            (ex.HResult is unchecked((int)0x80020003) or unchecked((int)0x80020006))
+        {
+            // Excel versions without dynamic arrays expose neither HasSpill nor Formula2.
+            return hasArray ? CheckLegacyArray(cell, address) : FormulaMode.Scalar;
+        }
+        if (spill)
+        {
+            var parent = cell.SpillParent;
+            try
+            {
+                if (parent.Row != cell.Row || parent.Column != cell.Column)
+                {
+                    if (inFormulas) return FormulaMode.Skip; // Only the anchor owns the expression.
+                    throw OfficeMcpException.InvalidData(
+                        $"ячейка {address} содержит результат динамического массива; измените ведущую ячейку");
+                }
+            }
+            finally
+            {
+                ComRelease.Release(parent);
+            }
+        }
+
+        if (spill) return FormulaMode.Dynamic;
+        return hasArray ? CheckLegacyArray(cell, address) : FormulaMode.Scalar;
+    }
+
+    private static FormulaMode CheckLegacyArray(ExcelRange cell, string address)
+    {
+        var array = cell.CurrentArray;
+        try
+        {
+            if (Convert.ToDouble(array.CountLarge) != 1)
+            {
+                throw OfficeMcpException.InvalidData(
+                    $"ячейка {address} входит в массив {array.Address[false, false]}; измените массив целиком");
+            }
+            return FormulaMode.LegacyArray;
+        }
+        finally
+        {
+            ComRelease.Release(array);
+        }
+    }
+
     public Task<ReplaceResult> ReplaceAsync(string workbook, string? sheet, string find, string replacement, string lookIn = "formulas", bool matchCase = false, bool matchEntireCell = false, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrEmpty(find))
@@ -78,55 +134,36 @@ public sealed partial class ExcelLiveService
             var worksheets = GetWorksheets(wb, sheet);
             try
             {
-                var count = 0;
-                var cells = new List<string>();
-                var truncated = false;
+                // Validate every array match before writing anything. Excel can otherwise open
+                // a modal "cannot change part of an array" dialog after earlier edits succeeded.
+                var edits = new List<(ExcelWorksheet Sheet, string Address, string Text, bool Literal, FormulaMode Mode)>();
                 foreach (var ws in worksheets)
                 {
                     foreach (var address in FindAddresses(ws, find, inFormulas, matchCase, matchEntireCell))
                     {
-                        ExcelRange? cell = null;
+                        var cell = ws.Range[address];
                         try
                         {
-                            cell = ws.Range[address];
-                            var value = ConvertScalar(cell.Value2);
+                            var mode = ReplacementMode(cell, address, inFormulas);
+                            if (mode == FormulaMode.Skip) continue;
                             var isFormula = cell.HasFormula is true;
-                            var formula = isFormula ? cell.Formula as string : null;
+                            var value = ConvertScalar(cell.Value2);
+                            var formula = inFormulas && isFormula ? mode switch
+                            {
+                                FormulaMode.LegacyArray => cell.FormulaArray as string,
+                                FormulaMode.Dynamic => cell.Formula2 as string,
+                                _ => cell.Formula as string
+                            } : null;
                             var text = SearchText(value, formula, inFormulas);
-                            if (text is null)
-                            {
-                                continue;
-                            }
-
+                            if (text is null) continue;
                             var newText = matchEntireCell ? replacement : text.Replace(find, replacement, comparison);
-                            if (!matchEntireCell && !isFormula && value is string)
+                            var literal = !matchEntireCell && !isFormula && (value is string || newText.StartsWith('='));
+                            if (mode == FormulaMode.LegacyArray && newText.StartsWith('=') && newText.Length > 255)
                             {
-                                // A partial edit of a text constant stays literal text (apostrophe
-                                // prefix): leading zeros and boolean-looking results are not reinterpreted.
-                                cell.Formula = "'" + newText;
+                                throw OfficeMcpException.InvalidData(
+                                    $"ячейка {address}: формула массива превышает предел FormulaArray в 255 символов");
                             }
-                            else
-                            {
-                                var content = ToCellContent(newText);
-                                if (content is string s && s.StartsWith('='))
-                                {
-                                    cell.Formula = !matchEntireCell && !isFormula ? "'" + s : s;
-                                }
-                                else
-                                {
-                                    cell.Value2 = content;
-                                }
-                            }
-
-                            count++;
-                            if (cells.Count < MaxFindResults)
-                            {
-                                cells.Add($"{ws.Name}!{address}");
-                            }
-                            else
-                            {
-                                truncated = true;
-                            }
+                            edits.Add((ws, address, newText, literal, mode));
                         }
                         finally
                         {
@@ -135,7 +172,36 @@ public sealed partial class ExcelLiveService
                     }
                 }
 
-                return new ReplaceResult(count, cells.ToArray(), truncated);
+                var cells = new List<string>();
+                foreach (var edit in edits)
+                {
+                    var cell = edit.Sheet.Range[edit.Address];
+                    try
+                    {
+                        if (edit.Literal)
+                        {
+                            cell.Formula = "'" + edit.Text;
+                        }
+                        else if (edit.Text.StartsWith('='))
+                        {
+                            if (edit.Mode == FormulaMode.LegacyArray) cell.FormulaArray = edit.Text;
+                            else if (edit.Mode == FormulaMode.Dynamic) cell.Formula2 = edit.Text;
+                            else cell.Formula = edit.Text;
+                        }
+                        else
+                        {
+                            cell.Value2 = ToCellContent(edit.Text);
+                        }
+
+                        if (cells.Count < MaxFindResults) cells.Add($"{edit.Sheet.Name}!{edit.Address}");
+                    }
+                    finally
+                    {
+                        ComRelease.Release(cell);
+                    }
+                }
+
+                return new ReplaceResult(edits.Count, cells.ToArray(), edits.Count > MaxFindResults);
             }
             finally
             {

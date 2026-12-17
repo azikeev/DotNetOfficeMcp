@@ -143,7 +143,9 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
     internal void WarnCleanup(Exception ex) =>
         logger.LogWarning(ex, "Ошибка очистки после закрытия книги Excel.");
 
-    internal void QuitIfIdle()
+    internal void QuitIfIdle() => QuitIfIdleCore(disposing: false);
+
+    private void QuitIfIdleCore(bool disposing)
     {
         if (_app is null || !_launchedByUs)
         {
@@ -164,6 +166,10 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
 
         if (count > 0)
         {
+            if (disposing)
+            {
+                logger.LogWarning("Leaving the launched Excel running: {Count} workbook(s) still open.", count);
+            }
             return;
         }
 
@@ -197,37 +203,20 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
         {
             com.Invoke(() =>
             {
-                var app = _app!;
-                _app = null;
                 try
                 {
-                    if (_launchedByUs)
-                    {
-                        var workbooks = app.Workbooks;
-                        try
-                        {
-                            if (workbooks.Count == 0)
-                            {
-                                app.Quit();
-                            }
-                            else
-                            {
-                                logger.LogWarning(
-                                    "Leaving the launched Excel running: {Count} workbook(s) still open.",
-                                    workbooks.Count);
-                            }
-                        }
-                        finally
-                        {
-                            ComRelease.Release(workbooks);
-                        }
-                    }
+                    QuitIfIdleCore(disposing: true);
                 }
                 finally
                 {
-                    // One decrement per acquisition: the RCW is shared per COM identity, so
-                    // FinalReleaseComObject here would invalidate references held by other owners.
-                    Marshal.ReleaseComObject(app);
+                    // QuitIfIdleCore already releases a launched, idle instance.
+                    // Otherwise release only our reference, leaving the user's Excel running.
+                    if (_app is { } app)
+                    {
+                        _app = null;
+                        _launchedByUs = false;
+                        Marshal.ReleaseComObject(app);
+                    }
                 }
             });
         }

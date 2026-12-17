@@ -472,7 +472,18 @@ public sealed partial class OpenXmlWorkbookService
                 throw OfficeMcpException.InvalidData("диапазон пересекает существующее объединение ячеек");
             }
 
-            // Excel keeps only the top-left value of a merged range.
+            // Merging keeps only the top-left cell. Even a fully covered multi-cell array
+            // would leave its master spanning cells that can no longer hold outputs.
+            foreach (var group in ArrayIndex.Build(worksheetPart).Intersecting(bounds))
+            {
+                if (group.IsDataTable || group.Range.Start != bounds.Start || group.Range.End != bounds.Start)
+                {
+                    throw OfficeMcpException.InvalidData(
+                        $"объединение {bounds.Address} затрагивает массив {group.Range.Address}; используйте Live-режим");
+                }
+            }
+
+            var changes = new WorkbookChanges();
             var sheetData = worksheet.GetFirstChild<SheetData>();
             if (sheetData is not null)
             {
@@ -481,6 +492,7 @@ public sealed partial class OpenXmlWorkbookService
                     var reference = CellRef.Parse(cell.CellReference!.Value!);
                     if (Inside(bounds, reference) && reference != bounds.Start)
                     {
+                        changes.AddCell(sheet, reference.Address);
                         cell.Remove();
                     }
                 }
@@ -490,6 +502,7 @@ public sealed partial class OpenXmlWorkbookService
             merges.Append(new MergeCell { Reference = bounds.Address });
             merges.Count = (uint)merges.ChildElements.Count;
             worksheet.Save();
+            FinishChanges(doc, changes);
             return bounds.Address;
         });
     }

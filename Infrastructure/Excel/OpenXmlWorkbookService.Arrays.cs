@@ -12,14 +12,14 @@ public sealed partial class OpenXmlWorkbookService
     private static void EnsureArrayEditAllowed(WorksheetPart part, RangeRef target) =>
         ArrayIndex.Build(part).EnsureWritable(target);
 
-    /// <summary>R20-08: one pass over the sheet collecting every CSE group, so a bulk replace
+    /// <summary>R20-08: one pass over the sheet collecting CSE, spill and What-If output ranges, so a bulk replace
     /// checks many matches without re-walking the XML per match.</summary>
     private sealed class ArrayIndex
     {
-        internal sealed record Group(RangeRef Range, CellRef Master, string Formula, bool MasterHasCache);
+        internal sealed record Group(RangeRef Range, CellRef Master, bool MasterHasCache, bool IsDataTable);
 
         private readonly List<Group> _groups;
-        // A 1x1 array cannot be partially overwritten. Exclude it once for all Replace matches.
+        // A 1x1 CSE can be replaced directly. A What-If table also depends on input references.
         private List<Group>? _writeGuards;
 
         private ArrayIndex(List<Group> groups) => _groups = groups;
@@ -30,12 +30,13 @@ public sealed partial class OpenXmlWorkbookService
             foreach (var cell in part.Worksheet!.Descendants<Cell>())
             {
                 if (cell.CellFormula is { } f
-                    && f.FormulaType?.Value == CellFormulaValues.Array
+                    && (f.FormulaType?.Value == CellFormulaValues.Array || f.FormulaType?.Value == CellFormulaValues.DataTable)
                     && f.Reference?.Value is { } reference
                     && cell.CellReference?.Value is { } cr)
                 {
                     var range = RangeRef.Parse(reference);
-                    groups.Add(new Group(range, CellRef.Parse(cr), f.Text, cell.CellValue is not null));
+                    groups.Add(new Group(range, CellRef.Parse(cr), cell.CellValue is not null,
+                        f.FormulaType!.Value == CellFormulaValues.DataTable));
                 }
             }
 
@@ -53,15 +54,22 @@ public sealed partial class OpenXmlWorkbookService
 
         public void EnsureWritable(RangeRef target)
         {
-            foreach (var g in _writeGuards ??= _groups.Where(g => g.Range.Start != g.Range.End).ToList())
+            foreach (var g in _writeGuards ??= _groups.Where(g => g.IsDataTable || g.Range.Start != g.Range.End).ToList())
             {
+                if (!Overlaps(g.Range, target)) continue;
+                if (g.IsDataTable)
+                {
+                    throw OfficeMcpException.InvalidData(
+                        $"диапазон {target.Address} затрагивает таблицу подстановки {g.Range.Address}; используйте Live-режим");
+                }
+
                 var fullyCovered = target.Start.Row <= g.Range.Start.Row && target.Start.Column <= g.Range.Start.Column
                     && target.End.Row >= g.Range.End.Row && target.End.Column >= g.Range.End.Column;
-                if (Overlaps(g.Range, target) && !fullyCovered)
+                if (!fullyCovered)
                 {
                     throw OfficeMcpException.InvalidData(
                         $"диапазон {target.Address} частично перезаписывает массив {g.Range.Address}; " +
-                        "измените массив целиком или используйте live-режим");
+                        "измените массив целиком или используйте Live-режим");
                 }
             }
         }

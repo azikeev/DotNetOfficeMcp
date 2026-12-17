@@ -226,7 +226,8 @@ public sealed partial class OpenXmlWorkbookService
                 var pos = CellRef.Parse(addr);
                 var vertex = new CellVertex(sheetName.ToUpperInvariant(), addr, pos, cell);
                 cellVertices[(sheetName.ToUpperInvariant(), addr)] = vertex;
-                if (f.FormulaType?.Value == CellFormulaValues.Array && f.Reference?.Value is { } arrayRef)
+                var whatIf = f.FormulaType?.Value == CellFormulaValues.DataTable;
+                if ((whatIf || f.FormulaType?.Value == CellFormulaValues.Array) && f.Reference?.Value is { } arrayRef)
                 {
                     arrayByMaster[vertex] = RangeRef.Parse(arrayRef);
                 }
@@ -249,7 +250,13 @@ public sealed partial class OpenXmlWorkbookService
                     }
                 }
 
-                if (!string.IsNullOrEmpty(f.Text))
+                if (whatIf)
+                {
+                    // What-If tables recalculate the workbook with substituted inputs. Their
+                    // dependencies are not described by the (empty) formula text.
+                    Register(vertex, new FormulaRefs([], [], Uncertain: true, SeedsItself: false));
+                }
+                else if (!string.IsNullOrEmpty(f.Text))
                 {
                     parsed++;
                     Register(vertex, SafeScan(f.Text, sheetName));

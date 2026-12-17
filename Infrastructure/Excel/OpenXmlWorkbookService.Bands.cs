@@ -71,6 +71,19 @@ public sealed partial class OpenXmlWorkbookService
                         $"массивной формулой '{arrayRef}'");
                 }
 
+                // A What-If table stores its input addresses separately from the result range.
+                if (f.FormulaType?.Value == CellFormulaValues.DataTable)
+                {
+                    foreach (var address in new[] { f.Reference?.Value, f.R1?.Value, f.R2?.Value })
+                    {
+                        if (address is not null && AxisEnd(RangeRef.Parse(address), rows) >= start)
+                        {
+                            throw OfficeMcpException.InvalidData(
+                                $"сдвиг затрагивает таблицу подстановки {f.Reference} или её входные ячейки; используйте Live-режим");
+                        }
+                    }
+                }
+
                 if (f.SharedIndex is { } si)
                 {
                     var key = si.Value;

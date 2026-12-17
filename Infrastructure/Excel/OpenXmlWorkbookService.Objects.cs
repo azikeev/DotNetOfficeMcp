@@ -71,11 +71,10 @@ public sealed partial class OpenXmlWorkbookService
 
             var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
             var headers = ReadTableHeaders(sheetData, sharedStrings, bounds, hasHeader);
-            var headerIndex = ArrayIndex.Build(wsPart);
+            ArrayIndex.Build(wsPart).EnsureVacant(RangeRef.FromDimensions(bounds.Start, 1, headers.Length));
             for (var c = 0; c < headers.Length; c++)
             {
                 var cellRef = new CellRef(bounds.Start.Row, bounds.Start.Column + c);
-                headerIndex.EnsureWritable(new RangeRef(cellRef, cellRef));
                 WriteTextPreservingStyle(sheetData, cellRef, headers[c]);
             }
 
