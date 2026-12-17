@@ -805,7 +805,7 @@ public sealed partial class OpenXmlWorkbookService
             var sheetData = worksheet.GetFirstChild<SheetData>();
 
             // R20-07: the sheet-limit check lives in CheckBandEdit so every entry point shares it.
-            CheckBandEdit(worksheetPart, rows, insert, start, count);
+            var sortEdits = CheckBandEdit(worksheetPart, rows, insert, start, count);
             // R20-04: snapshot the shifted band before mutation so dependent caches are cleared.
             var band = AffectedBand(worksheetPart, rows, start, count, insert);
 
@@ -816,7 +816,7 @@ public sealed partial class OpenXmlWorkbookService
                 ShiftColumnDefinitions(worksheet, insert, start, count);
             }
 
-            ApplyBandEdit(worksheetPart, rows, insert, start, count);
+            ApplyBandEdit(worksheetPart, sortEdits, rows, insert, start, count);
 
             worksheet.Save();
             var changes = new WorkbookChanges { Structural = true };

@@ -21,7 +21,7 @@ public sealed partial class OpenXmlWorkbookService
 
     /// <summary>Throws InvalidData when the band [start, start+count-1] cuts an object that cannot be
     /// shifted or removed wholesale. growingTable is the one table allowed to grow (AddTableRow).</summary>
-    private static void CheckBandEdit(WorksheetPart part, bool rows, bool insert, int start, int count, Table? growingTable = null)
+    private static List<Action> CheckBandEdit(WorksheetPart part, bool rows, bool insert, int start, int count, Table? growingTable = null)
     {
         var end = start + count - 1;
         var worksheet = part.Worksheet!;
@@ -112,13 +112,14 @@ public sealed partial class OpenXmlWorkbookService
             }
         }
 
-        // R20-05: a sheet autofilter carries relative column ids and sort conditions; a deletion that
-        // removes its header, a filtered column or a sorted column cannot be translated — refuse.
+        // A surviving sheet filter needs its header and all filtered columns.
+        AutoFilter? removedFilter = null;
         if (worksheet.GetFirstChild<AutoFilter>() is { } sheetFilter && sheetFilter.Reference?.Value is { } filterReference)
         {
             var filter = RangeRef.Parse(filterReference);
             var (newStart, newEnd) = ShiftSpan(AxisStart(filter, rows), AxisEnd(filter, rows), insert, start, end, count);
             var filterGone = !insert && (rows ? newEnd <= newStart : newEnd < newStart);
+            if (filterGone) removedFilter = sheetFilter;
             if (!insert && !filterGone)
             {
                 if (rows && start <= filter.Start.Row && end >= filter.Start.Row)
@@ -136,27 +137,6 @@ public sealed partial class OpenXmlWorkbookService
                         {
                             throw OfficeMcpException.InvalidData(
                                 "удаление затрагивает отфильтрованный столбец автофильтра; выполните операцию в Live-режиме");
-                        }
-                    }
-                }
-
-                if (worksheet.GetFirstChild<SortState>() is { } sortState)
-                {
-                    foreach (var condition in sortState.Elements<SortCondition>())
-                    {
-                        if (condition.Reference?.Value is not { } conditionReference)
-                        {
-                            continue;
-                        }
-
-                        var span = RangeRef.Parse(conditionReference);
-                        var cs = AxisStart(span, rows);
-                        var ce = AxisEnd(span, rows);
-                        var destroyed = rows ? cs >= start && ce <= end : cs <= end && ce >= start;
-                        if (destroyed)
-                        {
-                            throw OfficeMcpException.InvalidData(
-                                "удаление затрагивает диапазон сортировки автофильтра; выполните операцию в Live-режиме");
                         }
                     }
                 }
@@ -194,6 +174,84 @@ public sealed partial class OpenXmlWorkbookService
                     $"сдвиг {AxisNoun(rows)} пересекает якоря рисунков/примечаний; выполните операцию в Live-режиме");
             }
         }
+
+        return PlanSortEdits(EnumerateSortStates(part), rows, insert, start, end, count, growingTable, removedFilter);
+    }
+
+    private static IEnumerable<SortState> EnumerateSortStates(WorksheetPart part)
+    {
+        IEnumerable<OpenXmlElement> owners = TablesOnSheet(part).Prepend<OpenXmlElement>(part.Worksheet!);
+        return owners.SelectMany(OwnerSortStates);
+    }
+
+    private static IEnumerable<SortState> OwnerSortStates(OpenXmlElement owner)
+    {
+        if (owner.GetFirstChild<SortState>() is { } direct) yield return direct;
+        if (owner.GetFirstChild<AutoFilter>()?.GetFirstChild<SortState>() is { } nested) yield return nested;
+    }
+
+    private static RangeRef SortRange(string? reference)
+    {
+        try
+        {
+            return RangeRef.Parse(reference ?? "");
+        }
+        catch (OfficeMcpException)
+        {
+            throw OfficeMcpException.InvalidData(
+                $"не удалось определить диапазон сортировки '{reference}'; выполните операцию в Live-режиме");
+        }
+    }
+
+    // Capture original coordinates before any cells move. Apply once, before saving table parts.
+    private static List<Action> PlanSortEdits(IEnumerable<SortState> sorts, bool rows, bool insert, int start, int end,
+        int count, Table? growingTable, AutoFilter? removedFilter)
+    {
+        var edits = new List<Action>();
+        foreach (var sort in sorts)
+        {
+            if (removedFilter is not null && sort.Parent == removedFilter) continue;
+            var grow = growingTable is not null && sort.Ancestors<Table>().Contains(growingTable);
+            var horizontal = sort.ColumnSort?.Value == true;
+
+            string? Translate(RangeRef range, bool key)
+            {
+                var first = AxisStart(range, rows);
+                var last = AxisEnd(range, rows);
+                var (lo, hi) = ShiftSpan(first, last, insert, start, end, count);
+                // Extend a table sort ending on the last data row, excluding any totals.
+                // A left-to-right sort identifies a particular row as its key.
+                if (grow && last == start - 1 && !(key && horizontal)) hi += count;
+                if (hi < lo) return null;
+                return (rows
+                    ? new RangeRef(new CellRef(lo, range.Start.Column), new CellRef(hi, range.End.Column))
+                    : new RangeRef(new CellRef(range.Start.Row, lo), new CellRef(range.End.Row, hi))).Address;
+            }
+
+            var target = Translate(SortRange(sort.Reference?.Value), key: false);
+            if (target is null)
+            {
+                edits.Add(sort.Remove);
+                continue;
+            }
+
+            edits.Add(() => sort.Reference = target);
+            foreach (var condition in sort.Elements<SortCondition>())
+            {
+                var range = SortRange(condition.Reference?.Value);
+                var key = Translate(range, key: true);
+                if (key is null || (!insert && rows == horizontal &&
+                    AxisStart(range, rows) <= end && AxisEnd(range, rows) >= start))
+                {
+                    throw OfficeMcpException.InvalidData(
+                        $"удаление затрагивает ключ сортировки {range.Address}; выполните операцию в Live-режиме");
+                }
+
+                edits.Add(() => condition.Reference = key);
+            }
+        }
+
+        return edits;
     }
 
     /// <summary>R20-07: insertion must not push any movable object past the sheet limit. Computes the new
@@ -270,16 +328,13 @@ public sealed partial class OpenXmlWorkbookService
             ConsiderRef(table.GetFirstChild<AutoFilter>()?.Reference?.Value);
         }
 
-        if (worksheet.GetFirstChild<AutoFilter>() is { } filter)
+        ConsiderRef(worksheet.GetFirstChild<AutoFilter>()?.Reference?.Value);
+        foreach (var sort in EnumerateSortStates(part))
         {
-            ConsiderRef(filter.Reference?.Value);
-            if (worksheet.GetFirstChild<SortState>() is { } sort)
+            Consider(AxisEnd(SortRange(sort.Reference?.Value), rows));
+            foreach (var condition in sort.Elements<SortCondition>())
             {
-                ConsiderRef(sort.Reference?.Value);
-                foreach (var condition in sort.Elements<SortCondition>())
-                {
-                    ConsiderRef(condition.Reference?.Value);
-                }
+                Consider(AxisEnd(SortRange(condition.Reference?.Value), rows));
             }
         }
 
@@ -473,11 +528,12 @@ public sealed partial class OpenXmlWorkbookService
 
     /// <summary>Shifts/removes the non-cell objects after CheckBandEdit has approved the band. Cell,
     /// merge and column-definition shifts are handled by the caller (ShiftCells/ShiftMerges/...).</summary>
-    private static void ApplyBandEdit(WorksheetPart part, bool rows, bool insert, int start, int count, Table? growingTable = null)
+    private static void ApplyBandEdit(WorksheetPart part, List<Action> sortEdits, bool rows, bool insert, int start, int count, Table? growingTable = null)
     {
         var end = start + count - 1;
         var worksheet = part.Worksheet!;
 
+        foreach (var edit in sortEdits) edit();
         foreach (var table in TablesOnSheet(part).ToList())
         {
             if (ReferenceEquals(table, growingTable))
@@ -571,8 +627,7 @@ public sealed partial class OpenXmlWorkbookService
         return (s < start ? s : s > end ? s - count : start, e < start ? e : e > end ? e - count : start - 1);
     }
 
-    /// <summary>R20-05: shifts the sheet autofilter, its relative FilterColumn ids, SortState/SortCondition
-    /// ranges and the local _xlnm._FilterDatabase name. A filter left without data rows (or without
+    /// <summary>R20-05: shifts the sheet autofilter, its relative FilterColumn ids and the local _xlnm._FilterDatabase name. A filter left without data rows (or without
     /// columns) is removed together with its sort state and service name.</summary>
     private static void ShiftSheetAutoFilter(WorksheetPart part, bool rows, bool insert, int start, int end, int count)
     {
@@ -587,7 +642,6 @@ public sealed partial class OpenXmlWorkbookService
         if (rows ? newEnd <= newStart : newEnd < newStart)
         {
             filter.Remove();
-            worksheet.GetFirstChild<SortState>()?.Remove();
             SetFilterDatabaseName(part, null);
             return;
         }
@@ -611,41 +665,6 @@ public sealed partial class OpenXmlWorkbookService
                 var moved = insert ? (absolute >= start ? absolute + count : absolute)
                     : absolute > end ? absolute - count : absolute;
                 column.ColumnId = (uint)(moved - newStart);
-            }
-        }
-
-        if (worksheet.GetFirstChild<SortState>() is { } sortState && sortState.Reference?.Value is { } sortReference)
-        {
-            var sortBounds = RangeRef.Parse(sortReference);
-            var (ss, se) = ShiftSpan(AxisStart(sortBounds, rows), AxisEnd(sortBounds, rows), insert, start, end, count);
-            if (se < ss)
-            {
-                sortState.Remove();
-            }
-            else
-            {
-                sortState.Reference = (rows
-                    ? new RangeRef(new CellRef(ss, sortBounds.Start.Column), new CellRef(se, sortBounds.End.Column))
-                    : new RangeRef(new CellRef(sortBounds.Start.Row, ss), new CellRef(sortBounds.End.Row, se))).Address;
-                foreach (var condition in sortState.Elements<SortCondition>().ToList())
-                {
-                    if (condition.Reference?.Value is not { } conditionReference)
-                    {
-                        continue;
-                    }
-
-                    var span = RangeRef.Parse(conditionReference);
-                    var (cs, ce) = ShiftSpan(AxisStart(span, rows), AxisEnd(span, rows), insert, start, end, count);
-                    if (ce < cs)
-                    {
-                        condition.Remove();
-                        continue;
-                    }
-
-                    condition.Reference = (rows
-                        ? new RangeRef(new CellRef(cs, span.Start.Column), new CellRef(ce, span.End.Column))
-                        : new RangeRef(new CellRef(span.Start.Row, cs), new CellRef(span.End.Row, ce))).Address;
-                }
             }
         }
 
@@ -683,7 +702,7 @@ public sealed partial class OpenXmlWorkbookService
         }
 
         var label = SheetNameOf(doc, part);
-        var quoted = label.Contains(' ') ? $"'{label}'" : label;
+        var quoted = QuoteSheetName(label);
         var address = name.Text?.Contains('$') == true
             ? $"${CellRef.ColumnName(range.Start.Column)}${range.Start.Row}:${CellRef.ColumnName(range.End.Column)}${range.End.Row}"
             : range.Address;
@@ -920,6 +939,7 @@ public sealed partial class OpenXmlWorkbookService
     /// with existing data, a neighbouring table or a merge. Refuse atomically rather than overwrite them.</summary>
     private static void CheckAddRowTarget(WorksheetPart wsPart, SheetData sheetData, RangeRef target, Table self)
     {
+        ArrayIndex.Build(wsPart).EnsureVacant(target);
         foreach (var cell in sheetData.Elements<Row>().SelectMany(r => r.Elements<Cell>()))
         {
             if (cell.CellReference?.Value is not { } cr || !CellRef.TryParse(cr, out var addr) || !Inside(target, addr))

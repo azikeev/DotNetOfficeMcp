@@ -5,60 +5,22 @@ using OfficeDotNetMCP.Infrastructure.Office;
 namespace OfficeDotNetMCP.Infrastructure.Excel;
 
 /// <summary>CODE_REVIEW_17 R17-03: legacy CSE arrays (CellFormula FormulaType=Array with a
-/// multi-cell Reference). File mode cannot spill, so a partial overwrite of an array is rejected
+/// single-cell or multi-cell Reference). File mode cannot spill, so a partial overwrite of an array is rejected
 /// and a values copy of an array cell with a cleared (stale) cache is refused.</summary>
 public sealed partial class OpenXmlWorkbookService
 {
-    private static IReadOnlyList<RangeRef> ArrayRanges(WorksheetPart part)
-    {
-        var ranges = new List<RangeRef>();
-        foreach (var cell in part.Worksheet!.Descendants<Cell>())
-        {
-            if (cell.CellFormula is { } f
-                && f.FormulaType?.Value == CellFormulaValues.Array
-                && f.Reference?.Value is { } reference)
-            {
-                var range = RangeRef.Parse(reference);
-                if (range.RowCount > 1 || range.ColumnCount > 1)
-                {
-                    ranges.Add(range);
-                }
-            }
-        }
-
-        return ranges;
-    }
-
-    private static IReadOnlyList<(RangeRef Range, Cell Master)> ArrayMasters(WorksheetPart part)
-    {
-        var masters = new List<(RangeRef, Cell)>();
-        foreach (var cell in part.Worksheet!.Descendants<Cell>())
-        {
-            if (cell.CellFormula is { } f
-                && f.FormulaType?.Value == CellFormulaValues.Array
-                && f.Reference?.Value is { } reference)
-            {
-                var range = RangeRef.Parse(reference);
-                if (range.RowCount > 1 || range.ColumnCount > 1)
-                {
-                    masters.Add((range, cell));
-                }
-            }
-        }
-
-        return masters;
-    }
-
     private static void EnsureArrayEditAllowed(WorksheetPart part, RangeRef target) =>
         ArrayIndex.Build(part).EnsureWritable(target);
 
-    /// <summary>R20-08: one pass over the sheet collecting every multi-cell CSE group, so a bulk replace
+    /// <summary>R20-08: one pass over the sheet collecting every CSE group, so a bulk replace
     /// checks many matches without re-walking the XML per match.</summary>
     private sealed class ArrayIndex
     {
         internal sealed record Group(RangeRef Range, CellRef Master, string Formula, bool MasterHasCache);
 
         private readonly List<Group> _groups;
+        // A 1x1 array cannot be partially overwritten. Exclude it once for all Replace matches.
+        private List<Group>? _writeGuards;
 
         private ArrayIndex(List<Group> groups) => _groups = groups;
 
@@ -73,19 +35,25 @@ public sealed partial class OpenXmlWorkbookService
                     && cell.CellReference?.Value is { } cr)
                 {
                     var range = RangeRef.Parse(reference);
-                    if (range.RowCount > 1 || range.ColumnCount > 1)
-                    {
-                        groups.Add(new Group(range, CellRef.Parse(cr), f.Text, cell.CellValue is not null));
-                    }
+                    groups.Add(new Group(range, CellRef.Parse(cr), f.Text, cell.CellValue is not null));
                 }
             }
 
             return new ArrayIndex(groups);
         }
 
+        public void EnsureVacant(RangeRef target)
+        {
+            if (_groups.FirstOrDefault(g => Overlaps(g.Range, target)) is { } group)
+            {
+                throw OfficeMcpException.InvalidData(
+                    $"диапазон {target.Address} занят массивом {group.Range.Address}; освободите его или используйте Live-режим");
+            }
+        }
+
         public void EnsureWritable(RangeRef target)
         {
-            foreach (var g in _groups)
+            foreach (var g in _writeGuards ??= _groups.Where(g => g.Range.Start != g.Range.End).ToList())
             {
                 var fullyCovered = target.Start.Row <= g.Range.Start.Row && target.Start.Column <= g.Range.Start.Column
                     && target.End.Row >= g.Range.End.Row && target.End.Column >= g.Range.End.Column;

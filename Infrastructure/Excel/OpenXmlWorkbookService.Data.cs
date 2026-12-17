@@ -256,7 +256,7 @@ public sealed partial class OpenXmlWorkbookService
                 : new HashSet<CellRef>();
 
             // R20-08: a whole-group all/formulas copy transfers the array definition (formula + ref) to
-            // the destination without stale caches; a partial group or a transpose is refused up front.
+            // the destination without stale caches; a partial group or a multi-cell array transpose is refused up front.
             var destMasters = new Dictionary<CellRef, (string Formula, string Ref)>();
             var destOutputs = new HashSet<CellRef>();
             if (pasteMode is "all" or "formulas")
@@ -269,6 +269,14 @@ public sealed partial class OpenXmlWorkbookService
                     {
                         throw OfficeMcpException.InvalidData(
                             $"копирование затрагивает часть массива {group.Range.Address}; скопируйте группу целиком или используйте live-режим");
+                    }
+
+                    if (group.Range.Start == group.Range.End)
+                    {
+                        var target = Destination(group.Master.Row - sourceBounds.Start.Row,
+                            group.Master.Column - sourceBounds.Start.Column);
+                        destMasters[target] = (group.Formula, target.Address);
+                        continue;
                     }
 
                     if (transpose)
@@ -300,13 +308,16 @@ public sealed partial class OpenXmlWorkbookService
                 }
             }
 
+            CellRef Destination(int row, int column) =>
+                new(destStart.Row + (transpose ? column : row), destStart.Column + (transpose ? row : column));
+
             var dataWritten = false;
             for (var r = 0; r < sourceBounds.RowCount; r++)
             {
                 for (var c = 0; c < sourceBounds.ColumnCount; c++)
                 {
                     var sourceRef = new CellRef(sourceBounds.Start.Row + r, sourceBounds.Start.Column + c);
-                    var destRef = new CellRef(destStart.Row + (transpose ? c : r), destStart.Column + (transpose ? r : c));
+                    var destRef = Destination(r, c);
                     sourceCells.TryGetValue(sourceRef, out var src);
                     var srcStyle = sourceStyles.GetValueOrDefault(sourceRef);
                     var destCell = FindCell(destData, destRef);

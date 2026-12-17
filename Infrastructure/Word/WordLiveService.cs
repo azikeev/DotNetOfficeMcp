@@ -1258,8 +1258,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
     private static string NormalizeCommentText(string text) =>
         text.Replace('\v', '\n').Replace('\r', '\n').TrimEnd('\n');
 
-    /// <summary>Absolute positions of comment reference marks (each sits at its comment's Scope.End)
-    /// within one paragraph.</summary>
+    /// <summary>A comment can span paragraphs. Only its reference occupies a character position.</summary>
     private static List<int> CommentMarkPositions(WordDocument doc, int paraStart, int paraEnd)
     {
         var marks = new List<int>();
@@ -1269,18 +1268,22 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
             for (var i = 1; i <= comments.Count; i++)
             {
                 var c = comments[i];
-                WordRange? scope = null;
+                WordRange? reference = null;
                 try
                 {
-                    scope = c.Scope;
-                    if (scope.Start >= paraStart && scope.Start < paraEnd)
+                    reference = c.Reference;
+                    if (reference.StoryType == WdStoryType.wdMainTextStory)
                     {
-                        marks.Add(scope.End);
+                        var position = reference.Start;
+                        if (position >= paraStart && position < paraEnd)
+                        {
+                            marks.Add(position);
+                        }
                     }
                 }
                 finally
                 {
-                    ComRelease.Release(scope, c);
+                    ComRelease.Release(reference, c);
                 }
             }
         }

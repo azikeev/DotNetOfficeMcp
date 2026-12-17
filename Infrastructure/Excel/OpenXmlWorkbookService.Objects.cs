@@ -54,11 +54,11 @@ public sealed partial class OpenXmlWorkbookService
                     throw OfficeMcpException.InvalidRange(range, "вставка строки заголовков выходит за пределы листа");
                 }
 
-                CheckBandEdit(wsPart, rows: true, insert: true, start: bounds.Start.Row, count: 1);
+                var sortEdits = CheckBandEdit(wsPart, rows: true, insert: true, start: bounds.Start.Row, count: 1);
                 headerShiftBand = AffectedBand(wsPart, rows: true, start: bounds.Start.Row, count: 1, insert: true);
                 ShiftCells(sheetData, rows: true, insert: true, start: bounds.Start.Row, count: 1);
                 ShiftMerges(worksheet, rows: true, insert: true, start: bounds.Start.Row, count: 1);
-                ApplyBandEdit(wsPart, rows: true, insert: true, start: bounds.Start.Row, count: 1);
+                ApplyBandEdit(wsPart, sortEdits, rows: true, insert: true, start: bounds.Start.Row, count: 1);
                 bounds = new RangeRef(bounds.Start, new CellRef(bounds.End.Row + 1, bounds.End.Column));
             }
 
@@ -178,15 +178,19 @@ public sealed partial class OpenXmlWorkbookService
             if (hasTotals)
             {
                 // Make room above the totals row; the totals formula moves down intact and the table grows.
-                CheckBandEdit(wsPart, rows: true, insert: true, start: bounds.End.Row, count: 1, growingTable: definition);
+                var sortEdits = CheckBandEdit(wsPart, rows: true, insert: true, start: bounds.End.Row, count: 1, growingTable: definition);
                 totalsShiftBand = AffectedBand(wsPart, rows: true, start: bounds.End.Row, count: 1, insert: true);
                 ShiftCells(sheetData, rows: true, insert: true, start: bounds.End.Row, count: 1);
                 ShiftMerges(wsPart.Worksheet!, rows: true, insert: true, start: bounds.End.Row, count: 1);
-                ApplyBandEdit(wsPart, rows: true, insert: true, start: bounds.End.Row, count: 1, growingTable: definition);
+                ApplyBandEdit(wsPart, sortEdits, rows: true, insert: true, start: bounds.End.Row, count: 1, growingTable: definition);
             }
             else
             {
                 CheckAddRowTarget(wsPart, sheetData, newRowBounds, definition);
+                // Only this table grows. Other sheet objects keep their coordinates.
+                var sortEdits = PlanSortEdits(OwnerSortStates(definition), rows: true, insert: true,
+                    start: targetRow, end: targetRow, count: 1, growingTable: definition, removedFilter: null);
+                foreach (var edit in sortEdits) edit();
             }
 
             for (var c = 0; c < columns.Length; c++)
