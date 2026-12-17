@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Spreadsheet;
@@ -7,6 +8,10 @@ using OfficeDotNetMCP.Infrastructure.Office;
 
 namespace OfficeDotNetMCP.Infrastructure.Excel;
 
+/// <summary>Sheet names captured inside the same edit that changed them, so the response is a
+/// consistent snapshot of the operation rather than a separate later read (R18-11).</summary>
+internal sealed record SheetChangeResult(string Path, string[] Sheets);
+
 /// <summary>
 /// File-mode Excel operations on .xlsx via Open XML - no installed Office required.
 /// Strings starting with '=' are written as formulas; the workbook is marked for
@@ -14,7 +19,10 @@ namespace OfficeDotNetMCP.Infrastructure.Excel;
 /// </summary>
 public sealed partial class OpenXmlWorkbookService(PathGuard paths)
 {
-    public string CreateWorkbook(string path, IReadOnlyList<SheetSeed>? sheets = null)
+    public string CreateWorkbook(string path, IReadOnlyList<SheetSeed>? sheets = null) =>
+        CreateWorkbookWithSheets(path, sheets).Path;
+
+    internal SheetChangeResult CreateWorkbookWithSheets(string path, IReadOnlyList<SheetSeed>? sheets = null)
     {
         var full = paths.ValidateFilePath(path);
         if (File.Exists(full))
@@ -35,40 +43,45 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
 
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
 
-        using var doc = SpreadsheetDocument.Create(full, SpreadsheetDocumentType.Workbook);
-        var workbookPart = doc.AddWorkbookPart();
-        workbookPart.Workbook = new Workbook();
-        var sheetsElement = workbookPart.Workbook.AppendChild(new Sheets());
-
-        uint sheetId = 1;
-        var anyFormula = false;
-        foreach (var seed in seeds)
+        AtomicFile.Create(full, temp =>
         {
-            var worksheetPart = workbookPart.AddNewPart<WorksheetPart>();
-            worksheetPart.Worksheet = new Worksheet(new SheetData());
-            sheetsElement.Append(new Sheet
-            {
-                Id = workbookPart.GetIdOfPart(worksheetPart),
-                SheetId = sheetId++,
-                Name = seed.Name,
-            });
+            using var doc = SpreadsheetDocument.Create(temp, SpreadsheetDocumentType.Workbook);
+            var workbookPart = doc.AddWorkbookPart();
+            workbookPart.Workbook = new Workbook();
+            var sheetsElement = workbookPart.Workbook.AppendChild(new Sheets());
 
-            if (seed.Data is { Length: > 0 })
+            uint sheetId = 1;
+            var anyFormula = false;
+            foreach (var seed in seeds)
             {
-                var grid = JsonCell.ToGrid(seed.Data);
-                var start = CellRef.Parse(seed.StartCell);
-                anyFormula |= WriteGrid((SheetData)worksheetPart.Worksheet.FirstChild!, start, grid);
-                worksheetPart.Worksheet.Save();
+                var worksheetPart = workbookPart.AddNewPart<WorksheetPart>();
+                worksheetPart.Worksheet = new Worksheet(new SheetData());
+                sheetsElement.Append(new Sheet
+                {
+                    Id = workbookPart.GetIdOfPart(worksheetPart),
+                    SheetId = sheetId++,
+                    Name = seed.Name,
+                });
+
+                if (seed.Data is { Length: > 0 })
+                {
+                    var grid = JsonCell.ToGrid(seed.Data);
+                    var start = CellRef.Parse(seed.StartCell);
+                    ExcelRangeLimits.CheckDense(grid.GetLength(0), grid.GetLength(1));
+                    RangeRef.FromDimensions(start, grid.GetLength(0), grid.GetLength(1));
+                    anyFormula |= WriteGrid((SheetData)worksheetPart.Worksheet.FirstChild!, start, grid);
+                    worksheetPart.Worksheet.Save();
+                }
             }
-        }
 
-        if (anyFormula)
-        {
-            MarkFullRecalcOnLoad(workbookPart);
-        }
+            if (anyFormula)
+            {
+                MarkFullRecalcOnLoad(workbookPart);
+            }
 
-        workbookPart.Workbook.Save();
-        return full;
+            workbookPart.Workbook.Save();
+        });
+        return new SheetChangeResult(full, seeds.Select(s => s.Name).ToArray());
     }
 
     public string[] ListSheets(string path)
@@ -82,55 +95,71 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
 
     public string AddSheet(string path, string name, int? position = null)
     {
+        AddSheetWithSheets(path, name, position);
+        return name;
+    }
+
+    internal SheetChangeResult AddSheetWithSheets(string path, string name, int? position = null)
+    {
         ValidateSheetName(name);
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var workbookPart = doc.WorkbookPart!;
-        var sheetsElement = workbookPart.Workbook!.GetFirstChild<Sheets>()
-            ?? workbookPart.Workbook.AppendChild(new Sheets());
-
-        if (sheetsElement.Elements<Sheet>().Any(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase)))
+        var names = AtomicFile.Edit(full, tmp =>
         {
-            throw OfficeMcpException.InvalidData($"лист '{name}' уже существует");
-        }
+            using var doc = OpenWrite(tmp);
+            var workbookPart = doc.WorkbookPart!;
+            var sheetsElement = workbookPart.Workbook!.GetFirstChild<Sheets>()
+                ?? workbookPart.Workbook.AppendChild(new Sheets());
 
-        var worksheetPart = workbookPart.AddNewPart<WorksheetPart>();
-        worksheetPart.Worksheet = new Worksheet(new SheetData());
-        worksheetPart.Worksheet.Save();
-
-        var sheet = new Sheet
-        {
-            Id = workbookPart.GetIdOfPart(worksheetPart),
-            SheetId = sheetsElement.Elements<Sheet>().Select(s => s.SheetId?.Value ?? 0).DefaultIfEmpty(0u).Max() + 1,
-            Name = name,
-        };
-
-        var existing = sheetsElement.Elements<Sheet>().ToList();
-        if (position is { } pos)
-        {
-            if (pos < 1 || pos > existing.Count + 1)
+            if (sheetsElement.Elements<Sheet>().Any(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase)))
             {
-                throw OfficeMcpException.InvalidData($"позиция должна быть от 1 до {existing.Count + 1}");
+                throw OfficeMcpException.InvalidData($"лист '{name}' уже существует");
             }
 
-            if (pos <= existing.Count)
+            var worksheetPart = workbookPart.AddNewPart<WorksheetPart>();
+            worksheetPart.Worksheet = new Worksheet(new SheetData());
+            worksheetPart.Worksheet.Save();
+
+            var sheet = new Sheet
             {
-                sheetsElement.InsertBefore(sheet, existing[pos - 1]);
+                Id = workbookPart.GetIdOfPart(worksheetPart),
+                SheetId = sheetsElement.Elements<Sheet>().Select(s => s.SheetId?.Value ?? 0).DefaultIfEmpty(0u).Max() + 1,
+                Name = name,
+            };
+
+            var existing = sheetsElement.Elements<Sheet>().ToList();
+            if (position is { } pos)
+            {
+                if (pos < 1 || pos > existing.Count + 1)
+                {
+                    throw OfficeMcpException.InvalidData($"позиция должна быть от 1 до {existing.Count + 1}");
+                }
+
+                if (pos <= existing.Count)
+                {
+                    sheetsElement.InsertBefore(sheet, existing[pos - 1]);
+                }
+                else
+                {
+                    sheetsElement.Append(sheet);
+                }
             }
             else
             {
                 sheetsElement.Append(sheet);
             }
-        }
-        else
-        {
-            sheetsElement.Append(sheet);
-        }
 
-        workbookPart.Workbook.Save();
-        return name;
+            var newOrder = sheetsElement.Elements<Sheet>().ToList();
+            RemapLocalNames(workbookPart, oldOrder: existing, newOrder: newOrder);
+            InvalidateStructureChangeCaches(workbookPart,
+                existing.Select(s => s.Name!.Value!).ToArray(),
+                newOrder.Select(s => s.Name!.Value!).ToArray());
+            MarkFullRecalcOnLoad(workbookPart);
+            workbookPart.Workbook.Save();
+            return sheetsElement.Elements<Sheet>().Select(s => s.Name!.Value!).ToArray();
+        });
+        return new SheetChangeResult(full, names);
     }
 
     public RangeData ReadRange(string path, string sheet, string? range = null)
@@ -193,24 +222,28 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
 
         var grid = JsonCell.ToGrid(values);
         var start = CellRef.Parse(startCell);
+        ExcelRangeLimits.CheckDense(grid.GetLength(0), grid.GetLength(1));
         var bounds = RangeRef.FromDimensions(start, grid.GetLength(0), grid.GetLength(1));
 
-        using var doc = OpenWrite(full);
-        var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var sheetData = worksheetPart.Worksheet!.GetFirstChild<SheetData>();
-        if (sheetData is null)
+        return AtomicFile.Edit(full, tmp =>
         {
-            sheetData = worksheetPart.Worksheet.AppendChild(new SheetData());
-        }
+            using var doc = OpenWrite(tmp);
+            var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureArrayEditAllowed(worksheetPart, bounds);
+            var sheetData = worksheetPart.Worksheet!.GetFirstChild<SheetData>();
+            if (sheetData is null)
+            {
+                sheetData = worksheetPart.Worksheet.AppendChild(new SheetData());
+            }
 
-        if (WriteGrid(sheetData, start, grid))
-        {
-            MarkFullRecalcOnLoad(doc.WorkbookPart!);
-            doc.WorkbookPart!.Workbook!.Save();
-        }
-
-        worksheetPart.Worksheet.Save();
-        return bounds.Address;
+            WriteGrid(sheetData, start, grid);
+            worksheetPart.Worksheet.Save();
+            // Written values may feed formulas elsewhere: drop dependent caches until Excel recalculates.
+            var changes = new WorkbookChanges();
+            changes.AddRange(sheet, bounds);
+            FinishChanges(doc, changes);
+            return bounds.Address;
+        });
     }
 
     public string? GetUsedRange(string path, string sheet)
@@ -248,7 +281,7 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            throw OfficeMcpException.FileLockedByExcel(path);
+            throw FileErrors.Classify(path, ex);
         }
     }
 
@@ -260,7 +293,7 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            throw OfficeMcpException.FileLockedByExcel(path);
+            throw FileErrors.Classify(path, ex);
         }
     }
 
@@ -271,7 +304,12 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
         var sheet = workbookPart.Workbook!.Descendants<Sheet>()
             .FirstOrDefault(s => string.Equals(s.Name, sheetName, StringComparison.OrdinalIgnoreCase))
             ?? throw OfficeMcpException.SheetNotFound(sheetName, workbookLabel);
-        return (WorksheetPart)workbookPart.GetPartById(sheet.Id!);
+        if (workbookPart.GetPartById(sheet.Id!) is not WorksheetPart worksheetPart)
+        {
+            throw OfficeMcpException.InvalidData($"лист '{sheetName}' не является рабочим листом (сетка недоступна)");
+        }
+
+        return worksheetPart;
     }
 
     private static RangeRef? ComputeUsedRange(SheetData sheetData)
@@ -299,24 +337,40 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
     private static bool WriteGrid(SheetData sheetData, CellRef start, object?[,] grid)
     {
         var anyFormula = false;
+
+        // Rows and grid rows are both ascending: a single forward pointer replaces
+        // per-row/per-cell scans, so the merge is O(existing + written) instead of O(existing * written).
+        var rows = sheetData.Elements<Row>().ToList();
+        var rowPtr = 0;
         for (var r = 0; r < grid.GetLength(0); r++)
         {
             var rowIndex = (uint)(start.Row + r);
-            var row = sheetData.Elements<Row>().FirstOrDefault(x => x.RowIndex?.Value == rowIndex);
-            if (row is null)
+            while (rowPtr < rows.Count && (rows[rowPtr].RowIndex?.Value ?? 0) < rowIndex)
+            {
+                rowPtr++;
+            }
+
+            Row row;
+            if (rowPtr < rows.Count && rows[rowPtr].RowIndex?.Value == rowIndex)
+            {
+                row = rows[rowPtr];
+            }
+            else
             {
                 row = new Row { RowIndex = rowIndex };
-                var nextRow = sheetData.Elements<Row>().FirstOrDefault(x => x.RowIndex?.Value > rowIndex);
-                if (nextRow is null)
+                if (rowPtr < rows.Count)
                 {
-                    sheetData.Append(row);
+                    sheetData.InsertBefore(row, rows[rowPtr]);
                 }
                 else
                 {
-                    sheetData.InsertBefore(row, nextRow);
+                    sheetData.Append(row);
                 }
             }
 
+            var cells = row.Elements<Cell>().ToList();
+            var columns = cells.Select(x => x.CellReference is null ? 0 : CellRef.Parse(x.CellReference.Value!).Column).ToList();
+            var cellPtr = 0;
             for (var c = 0; c < grid.GetLength(1); c++)
             {
                 var reference = new CellRef(start.Row + r, start.Column + c);
@@ -324,25 +378,29 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
                 anyFormula |= value is string s && s.StartsWith('=');
 
                 var cell = BuildCell(reference.Address, value);
-                var existing = row.Elements<Cell>()
-                    .FirstOrDefault(x => string.Equals(x.CellReference, reference.Address, StringComparison.OrdinalIgnoreCase));
-                if (existing is not null)
+                while (cellPtr < cells.Count && columns[cellPtr] < reference.Column)
                 {
+                    cellPtr++;
+                }
+
+                if (cellPtr < cells.Count && columns[cellPtr] == reference.Column)
+                {
+                    var existing = cells[cellPtr];
+                    // Keep the cell's formatting (number format, borders, fill) when replacing content.
+                    if (existing.StyleIndex is not null)
+                    {
+                        cell.StyleIndex = existing.StyleIndex;
+                    }
+
                     row.ReplaceChild(cell, existing);
+                }
+                else if (cellPtr < cells.Count)
+                {
+                    row.InsertBefore(cell, cells[cellPtr]);
                 }
                 else
                 {
-                    var nextCell = row.Elements<Cell>()
-                        .FirstOrDefault(x => x.CellReference is not null &&
-                            CellRef.Parse(x.CellReference.Value!).Column > reference.Column);
-                    if (nextCell is null)
-                    {
-                        row.Append(cell);
-                    }
-                    else
-                    {
-                        row.InsertBefore(cell, nextCell);
-                    }
+                    row.Append(cell);
                 }
             }
         }
@@ -364,6 +422,14 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
             case double d:
                 cell.CellValue = new CellValue(d.ToString("R", CultureInfo.InvariantCulture));
                 break;
+            case LiteralText literal:
+                cell.DataType = CellValues.InlineString;
+                cell.InlineString = new InlineString(new Text(literal.Text));
+                break;
+            case CellErrorText error:
+                cell.DataType = CellValues.Error;
+                cell.CellValue = new CellValue(error.Text);
+                break;
             case string s when s.StartsWith('='):
                 cell.CellFormula = new CellFormula(s[1..]);
                 break;
@@ -376,12 +442,18 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
         return cell;
     }
 
+    /// <summary>Existing cell text carried through a copy: never reinterpreted as a formula.</summary>
+    private sealed record LiteralText(string Text);
+
+    /// <summary>Excel error value carried through a copy: keeps type e instead of becoming text.</summary>
+    private sealed record CellErrorText(string Text);
+
     private static object? ReadValue(Cell cell, SharedStringTable? sharedStrings)
     {
         var dataType = cell.DataType?.Value;
         if (dataType == CellValues.InlineString)
         {
-            return cell.InlineString?.Text?.Text ?? "";
+            return cell.InlineString is { } inline ? ReadTextWithRuns(inline) : "";
         }
 
         var text = cell.CellValue?.InnerText;
@@ -392,7 +464,8 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
 
         if (dataType == CellValues.SharedString)
         {
-            return sharedStrings?.ElementAt(int.Parse(text, CultureInfo.InvariantCulture)).InnerText ?? text;
+            var item = sharedStrings?.ElementAt(int.Parse(text, CultureInfo.InvariantCulture));
+            return item is null ? text : ReadTextWithRuns(item);
         }
 
         if (dataType == CellValues.Boolean)
@@ -406,6 +479,30 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
         }
 
         return double.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var number) ? number : text;
+    }
+
+    /// <summary>Plain text of an InlineString or SharedStringItem: Text and Runs in order,
+    /// phonetic annotations excluded (they are not part of the cell text).</summary>
+    private static string ReadTextWithRuns(OpenXmlElement container)
+    {
+        var builder = new StringBuilder();
+        foreach (var child in container.ChildElements)
+        {
+            switch (child)
+            {
+                case Text t:
+                    builder.Append(t.Text);
+                    break;
+                case Run run:
+                    foreach (var runText in run.Elements<Text>())
+                    {
+                        builder.Append(runText.Text);
+                    }
+                    break;
+            }
+        }
+
+        return builder.ToString();
     }
 
     private static void MarkFullRecalcOnLoad(WorkbookPart workbookPart)

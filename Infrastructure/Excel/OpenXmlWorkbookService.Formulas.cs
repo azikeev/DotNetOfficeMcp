@@ -27,10 +27,15 @@ public sealed partial class OpenXmlWorkbookService
             sheets = [match];
         }
 
+        var selected = sheets.Select(s => s.Name!.Value!.ToUpperInvariant()).ToHashSet();
         var result = new List<FormulaCell>();
-        foreach (var sheetElement in sheets)
+        foreach (var (sheetElement, worksheetPart) in GridSheets(workbookPart))
         {
-            var worksheetPart = (WorksheetPart)workbookPart.GetPartById(sheetElement.Id!);
+            if (!selected.Contains(sheetElement.Name!.Value!.ToUpperInvariant()))
+            {
+                continue;
+            }
+
             var sheetData = worksheetPart.Worksheet!.GetFirstChild<SheetData>();
             if (sheetData is null)
             {
@@ -82,63 +87,68 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var workbook = doc.WorkbookPart!.Workbook!;
-        uint? localSheetId = null;
-        if (sheet is not null)
+        return AtomicFile.Edit(full, tmp =>
         {
-            var sheets = workbook.Descendants<Sheet>().ToList();
-            var index = sheets.FindIndex(s => string.Equals(s.Name, sheet, StringComparison.OrdinalIgnoreCase));
-            if (index < 0)
+            using var doc = OpenWrite(tmp);
+            var workbook = doc.WorkbookPart!.Workbook!;
+            uint? localSheetId = null;
+            if (sheet is not null)
             {
-                throw OfficeMcpException.SheetNotFound(sheet, Path.GetFileName(full));
+                var sheets = workbook.Descendants<Sheet>().ToList();
+                var index = sheets.FindIndex(s => string.Equals(s.Name, sheet, StringComparison.OrdinalIgnoreCase));
+                if (index < 0)
+                {
+                    throw OfficeMcpException.SheetNotFound(sheet, Path.GetFileName(full));
+                }
+
+                localSheetId = (uint)index;
             }
 
-            localSheetId = (uint)index;
-        }
-
-        var definedNames = workbook.GetFirstChild<DefinedNames>();
-        if (definedNames is null)
-        {
-            definedNames = new DefinedNames();
-            // Schema order: definedNames comes after sheets and before calcPr.
-            var calc = workbook.GetFirstChild<CalculationProperties>();
-            var sheetsElement = workbook.GetFirstChild<Sheets>();
-            if (calc is not null)
+            var definedNames = workbook.GetFirstChild<DefinedNames>();
+            if (definedNames is null)
             {
-                workbook.InsertBefore(definedNames, calc);
+                definedNames = new DefinedNames();
+                // Schema order: definedNames comes after sheets and before calcPr.
+                var calc = workbook.GetFirstChild<CalculationProperties>();
+                var sheetsElement = workbook.GetFirstChild<Sheets>();
+                if (calc is not null)
+                {
+                    workbook.InsertBefore(definedNames, calc);
+                }
+                else if (sheetsElement is not null)
+                {
+                    workbook.InsertAfter(definedNames, sheetsElement);
+                }
+                else
+                {
+                    workbook.AppendChild(definedNames);
+                }
             }
-            else if (sheetsElement is not null)
+
+            var text = reference[1..]; // XML stores the reference without the leading '='.
+            var existing = definedNames.Elements<DefinedName>()
+                .FirstOrDefault(dn => string.Equals(dn.Name, name, StringComparison.OrdinalIgnoreCase)
+                    && dn.LocalSheetId?.Value == localSheetId);
+            if (existing is not null)
             {
-                workbook.InsertAfter(definedNames, sheetsElement);
+                existing.Text = text;
             }
             else
             {
-                workbook.AppendChild(definedNames);
-            }
-        }
+                var definedName = new DefinedName { Name = name, Text = text };
+                if (localSheetId is { } scope)
+                {
+                    definedName.LocalSheetId = scope;
+                }
 
-        var text = reference[1..]; // XML stores the reference without the leading '='.
-        var existing = definedNames.Elements<DefinedName>()
-            .FirstOrDefault(dn => string.Equals(dn.Name, name, StringComparison.OrdinalIgnoreCase)
-                && dn.LocalSheetId?.Value == localSheetId);
-        if (existing is not null)
-        {
-            existing.Text = text;
-        }
-        else
-        {
-            var definedName = new DefinedName { Name = name, Text = text };
-            if (localSheetId is { } scope)
-            {
-                definedName.LocalSheetId = scope;
+                definedNames.Append(definedName);
             }
 
-            definedNames.Append(definedName);
-        }
-
-        workbook.Save();
-        return new NamedRange(name, reference, sheet);
+            var changes = new WorkbookChanges();
+            changes.Names.Add(NameKey.Create(sheet, name));
+            FinishChanges(doc, changes);
+            return new NamedRange(name, reference, sheet);
+        });
     }
 
     public void DeleteName(string path, string name, string? sheet = null)
@@ -146,33 +156,38 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var workbook = doc.WorkbookPart!.Workbook!;
-        uint? localSheetId = null;
-        if (sheet is not null)
+        AtomicFile.Edit(full, tmp =>
         {
-            var sheets = workbook.Descendants<Sheet>().ToList();
-            var index = sheets.FindIndex(s => string.Equals(s.Name, sheet, StringComparison.OrdinalIgnoreCase));
-            if (index < 0)
+            using var doc = OpenWrite(tmp);
+            var workbook = doc.WorkbookPart!.Workbook!;
+            uint? localSheetId = null;
+            if (sheet is not null)
             {
-                throw OfficeMcpException.SheetNotFound(sheet, Path.GetFileName(full));
+                var sheets = workbook.Descendants<Sheet>().ToList();
+                var index = sheets.FindIndex(s => string.Equals(s.Name, sheet, StringComparison.OrdinalIgnoreCase));
+                if (index < 0)
+                {
+                    throw OfficeMcpException.SheetNotFound(sheet, Path.GetFileName(full));
+                }
+
+                localSheetId = (uint)index;
             }
 
-            localSheetId = (uint)index;
-        }
+            var definedNames = workbook.GetFirstChild<DefinedNames>();
+            var existing = definedNames?.Elements<DefinedName>()
+                .FirstOrDefault(dn => string.Equals(dn.Name, name, StringComparison.OrdinalIgnoreCase)
+                    && dn.LocalSheetId?.Value == localSheetId)
+                ?? throw OfficeMcpException.NameNotFound(sheet is null ? name : $"{sheet}!{name}");
 
-        var definedNames = workbook.GetFirstChild<DefinedNames>();
-        var existing = definedNames?.Elements<DefinedName>()
-            .FirstOrDefault(dn => string.Equals(dn.Name, name, StringComparison.OrdinalIgnoreCase)
-                && dn.LocalSheetId?.Value == localSheetId)
-            ?? throw OfficeMcpException.NameNotFound(sheet is null ? name : $"{sheet}!{name}");
+            existing.Remove();
+            if (definedNames is not null && !definedNames.HasChildren)
+            {
+                definedNames.Remove();
+            }
 
-        existing.Remove();
-        if (definedNames is not null && !definedNames.HasChildren)
-        {
-            definedNames.Remove();
-        }
-
-        workbook.Save();
+            var changes = new WorkbookChanges();
+            changes.Names.Add(NameKey.Create(sheet, name));
+            FinishChanges(doc, changes);
+        });
     }
 }

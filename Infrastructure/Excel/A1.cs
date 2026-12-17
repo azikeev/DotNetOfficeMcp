@@ -128,12 +128,13 @@ public readonly record struct RangeRef(CellRef Start, CellRef End)
             throw OfficeMcpException.InvalidRange(start.Address, "пустой диапазон");
         }
 
-        var end = new CellRef(start.Row + rowCount - 1, start.Column + columnCount - 1);
-        if (end.Row > CellRef.MaxRow || end.Column > CellRef.MaxColumn)
+        var endRow = (long)start.Row + rowCount - 1;
+        var endColumn = (long)start.Column + columnCount - 1;
+        if (endRow > CellRef.MaxRow || endColumn > CellRef.MaxColumn)
         {
             throw OfficeMcpException.InvalidRange(start.Address, "диапазон за пределами листа Excel");
         }
 
-        return new RangeRef(start, end);
+        return new RangeRef(start, new CellRef((int)endRow, (int)endColumn));
     }
 }

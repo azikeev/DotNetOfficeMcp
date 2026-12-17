@@ -138,7 +138,7 @@ public sealed partial class ExcelLiveTools
         [Description("Source range including headers, e.g. A1:C20")] string sourceRange,
         [Description("Worksheet for the pivot table")] string destSheet,
         [Description("Top-left cell of the pivot table, e.g. A1")] string destCell,
-        [Description("Pivot table name (auto 'PivotTable{n}' when omitted)")] string? name = null,
+        [Description("Pivot table name: letters (incl. Cyrillic), digits, '.', '_', '\\'; first char a letter or '_' (auto 'PivotTable{n}' when omitted)")] string? name = null,
         [Description("Header names to place as row fields")] string[]? rows = null,
         [Description("Header names to place as column fields")] string[]? columns = null,
         [Description("Value fields: {field, function} with function sum/count/average/min/max")] PivotValueSpec[]? values = null,

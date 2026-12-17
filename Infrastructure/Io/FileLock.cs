@@ -21,15 +21,22 @@ public static class FileLock
         }
         catch (UnauthorizedAccessException)
         {
-            return true;
+            // Access denial (ACL/read-only) is not a write lock.
+            return false;
         }
     }
 
-    public static void EnsureNotLocked(string path)
+    public static void EnsureNotLocked(string path) => EnsureNotLocked(path, word: false);
+
+    public static void EnsureNotLocked(string path, bool word)
     {
-        if (IsLocked(path))
+        try
         {
-            throw OfficeMcpException.FileLockedByExcel(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw FileErrors.Classify(path, ex, word);
         }
     }
 }

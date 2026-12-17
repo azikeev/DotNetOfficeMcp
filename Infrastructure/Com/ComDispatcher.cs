@@ -11,9 +11,17 @@ public sealed class ComDispatcher : IDisposable
 {
     private readonly BlockingCollection<WorkItem> _queue = new();
     private readonly Thread _thread;
+    private readonly TimeSpan _joinTimeout;
+    private readonly object _gate = new();
+    private bool _stopped;
 
-    public ComDispatcher()
+    public ComDispatcher() : this(TimeSpan.FromSeconds(10))
     {
+    }
+
+    internal ComDispatcher(TimeSpan joinTimeout)
+    {
+        _joinTimeout = joinTimeout;
         _thread = new Thread(ProcessQueue)
         {
             IsBackground = true,
@@ -70,18 +78,32 @@ public sealed class ComDispatcher : IDisposable
         {
             item.CancellationRegistration = cancellationToken.Register(() =>
             {
-                item.Cancelled = true;
-                tcs.TrySetCanceled(cancellationToken);
+                // Cancellation wins only before the STA thread starts the item; once running,
+                // the caller gets the real result/exception — a COM call cannot be aborted.
+                if (item.TryCancel())
+                {
+                    tcs.TrySetCanceled(cancellationToken);
+                }
             });
         }
 
-        try
+        lock (_gate)
         {
-            _queue.Add(item);
-        }
-        catch (InvalidOperationException)
-        {
-            throw new ObjectDisposedException(nameof(ComDispatcher));
+            if (_stopped)
+            {
+                item.CancellationRegistration.Dispose();
+                throw new ObjectDisposedException(nameof(ComDispatcher));
+            }
+
+            try
+            {
+                _queue.Add(item);
+            }
+            catch (InvalidOperationException)
+            {
+                item.CancellationRegistration.Dispose();
+                throw new ObjectDisposedException(nameof(ComDispatcher));
+            }
         }
 
         return tcs.Task;
@@ -95,36 +117,76 @@ public sealed class ComDispatcher : IDisposable
 
     private void ProcessQueue()
     {
-        foreach (var item in _queue.GetConsumingEnumerable())
+        IOleMessageFilter? previous = null;
+        try
         {
-            try
+            // R19-T01: the filter must be registered on the STA thread itself; it turns
+            // "server busy" into a bounded retry instead of an infinite COM wait.
+            previous = ComMessageFilterRegistration.Register(new ComMessageFilter());
+            foreach (var item in _queue.GetConsumingEnumerable())
             {
-                if (!item.Cancelled)
+                try
                 {
-                    item.Execute();
+                    if (item.TryStart())
+                    {
+                        item.Execute();
+                    }
+                }
+                finally
+                {
+                    item.CancellationRegistration.Dispose();
                 }
             }
-            finally
-            {
-                item.CancellationRegistration.Dispose();
-            }
+        }
+        finally
+        {
+            ComMessageFilterRegistration.Restore(previous);
+            // The consumer owns the queue: it is the only thread that drains it, and shutdown
+            // is published under _gate before CompleteAdding, so no Add can race this Dispose.
+            _queue.Dispose();
         }
     }
 
     public void Dispose()
     {
-        _queue.CompleteAdding();
+        lock (_gate)
+        {
+            if (_stopped)
+            {
+                return;
+            }
+
+            _stopped = true;
+            try
+            {
+                _queue.CompleteAdding();
+            }
+            catch (ObjectDisposedException)
+            {
+                // CompleteAdding publishes completion and then re-checks disposal; the consumer
+                // can drain and dispose the queue inside that window. The shutdown already
+                // happened — treat it as success (R18 §7.4).
+            }
+        }
+
         if (!IsOnDispatcherThread)
         {
-            _thread.Join(TimeSpan.FromSeconds(10));
+            _thread.Join(_joinTimeout);
         }
-        _queue.Dispose();
     }
 
     private sealed class WorkItem(Action execute)
     {
+        private const int Pending = 0;
+        private const int Running = 1;
+        private const int CancelledState = 2;
+
+        private int _state = Pending;
+
         public Action Execute { get; } = execute;
-        public volatile bool Cancelled;
         public CancellationTokenRegistration CancellationRegistration;
+
+        public bool TryStart() => Interlocked.CompareExchange(ref _state, Running, Pending) == Pending;
+        public bool TryCancel() => Interlocked.CompareExchange(ref _state, CancelledState, Pending) == Pending;
     }
 }

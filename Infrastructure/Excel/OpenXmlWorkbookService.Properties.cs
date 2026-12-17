@@ -38,26 +38,29 @@ public sealed partial class OpenXmlWorkbookService
             }
         }
 
-        using var doc = OpenWrite(full);
-        var core = doc.PackageProperties;
-        if (spec.Title is not null) core.Title = DocumentPropertyValues.NormalizeString(spec.Title);
-        if (spec.Subject is not null) core.Subject = DocumentPropertyValues.NormalizeString(spec.Subject);
-        if (spec.Author is not null) core.Creator = DocumentPropertyValues.NormalizeString(spec.Author);
-        if (spec.Keywords is not null) core.Keywords = DocumentPropertyValues.NormalizeString(spec.Keywords);
-        if (spec.Description is not null) core.Description = DocumentPropertyValues.NormalizeString(spec.Description);
-        if (spec.Category is not null) core.Category = DocumentPropertyValues.NormalizeString(spec.Category);
-
-        if (spec.Company is not null || spec.Manager is not null)
+        return AtomicFile.Edit(full, tmp =>
         {
-            SetAppProperties(doc, spec.Company, spec.Manager);
-        }
+            using var doc = OpenWrite(tmp);
+            var core = doc.PackageProperties;
+            if (spec.Title is not null) core.Title = DocumentPropertyValues.NormalizeString(spec.Title);
+            if (spec.Subject is not null) core.Subject = DocumentPropertyValues.NormalizeString(spec.Subject);
+            if (spec.Author is not null) core.Creator = DocumentPropertyValues.NormalizeString(spec.Author);
+            if (spec.Keywords is not null) core.Keywords = DocumentPropertyValues.NormalizeString(spec.Keywords);
+            if (spec.Description is not null) core.Description = DocumentPropertyValues.NormalizeString(spec.Description);
+            if (spec.Category is not null) core.Category = DocumentPropertyValues.NormalizeString(spec.Category);
 
-        if (spec.Custom is { Count: > 0 })
-        {
-            SetCustomProperties(doc, spec.Custom);
-        }
+            if (spec.Company is not null || spec.Manager is not null)
+            {
+                SetAppProperties(doc, spec.Company, spec.Manager);
+            }
 
-        return ReadProperties(doc);
+            if (spec.Custom is { Count: > 0 })
+            {
+                SetCustomProperties(doc, spec.Custom);
+            }
+
+            return ReadProperties(doc);
+        });
     }
 
     private static WorkbookProperties ReadProperties(SpreadsheetDocument doc)

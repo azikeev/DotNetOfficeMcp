@@ -27,6 +27,10 @@ public enum OfficeErrorCode
     DocumentNotOpen,
     FileLockedByWord,
     DocumentNeverSaved,
+    FileAccessDenied,
+    FileIoError,
+    FileConflict,
+    Busy,
 }
 
 /// <summary>
@@ -48,6 +52,13 @@ public sealed class OfficeMcpException : McpException
 
     public override string Message => Hint is null ? base.Message : $"{base.Message} {Hint}";
 
+    /// <summary>R19-T01: the application is alive but not pumping messages (modal dialog, busy
+    /// state). Distinct from a dead connection so the agent retries instead of reopening.</summary>
+    public static OfficeMcpException Busy(string application) => new(
+        OfficeErrorCode.Busy,
+        $"{application} не отвечает на запросы: приложение занято (вероятно, открыт модальный диалог).",
+        "Закройте диалог в окне приложения и повторите вызов; для работы с файлом на диске используйте файловые инструменты.");
+
     public static OfficeMcpException ExcelNotInstalled() => new(
         OfficeErrorCode.ExcelNotInstalled,
         "Excel не установлен на этом компьютере: живые операции (excel_live_*) недоступны.",
@@ -62,12 +73,12 @@ public sealed class OfficeMcpException : McpException
     public static OfficeMcpException ExcelNotRunning() => new(
         OfficeErrorCode.ExcelNotRunning,
         "Excel не запущен: нет открытых книг.",
-        "Откройте книгу через excel_live_open_workbook или используйте excel_file_*.");
+        "Откройте книгу через excel_live_open_workbook, создайте новую через excel_live_create_workbook или используйте excel_file_*.");
 
     public static OfficeMcpException WorkbookNotOpen(string workbook) => new(
         OfficeErrorCode.WorkbookNotOpen,
         $"Книга '{workbook}' не открыта в Excel.",
-        "Откройте её через excel_live_open_workbook или используйте excel_file_* для файла на диске.");
+        "Откройте её через excel_live_open_workbook, создайте новую через excel_live_create_workbook или используйте excel_file_* для файла на диске.");
 
     public static OfficeMcpException FileLockedByExcel(string path) => new(
         OfficeErrorCode.FileLockedByExcel,
@@ -77,7 +88,7 @@ public sealed class OfficeMcpException : McpException
     public static OfficeMcpException FileNotFound(string path) => new(
         OfficeErrorCode.FileNotFound,
         $"Файл '{path}' не найден.",
-        "Проверьте путь или создайте книгу через excel_file_create_workbook.");
+        "Проверьте путь или создайте книгу через excel_file_create_workbook / excel_live_create_workbook.");
 
     public static OfficeMcpException InvalidPath(string path, string reason) => new(
         OfficeErrorCode.InvalidPath,
@@ -115,7 +126,7 @@ public sealed class OfficeMcpException : McpException
     public static OfficeMcpException WorkbookNeverSaved(string workbook) => new(
         OfficeErrorCode.WorkbookNeverSaved,
         $"Книга '{workbook}' ещё ни разу не сохранялась на диск.",
-        "Сохраните её в Excel вручную или создайте файл через excel_file_create_workbook.");
+        "Передайте path в excel_live_save (сохранить как) или сохраните книгу в Excel вручную.");
 
     public static OfficeMcpException InvalidName(string name, string reason) => new(
         OfficeErrorCode.InvalidName,
@@ -141,12 +152,12 @@ public sealed class OfficeMcpException : McpException
     public static OfficeMcpException WordNotRunning() => new(
         OfficeErrorCode.WordNotRunning,
         "Word не запущен: нет открытых документов.",
-        "Откройте документ через word_live_open_document или используйте word_file_*.");
+        "Откройте документ через word_live_open_document, создайте новый через word_live_create_document или используйте word_file_*.");
 
     public static OfficeMcpException DocumentNotOpen(string document) => new(
         OfficeErrorCode.DocumentNotOpen,
         $"Документ '{document}' не открыт в Word.",
-        "Откройте его через word_live_open_document или используйте word_file_* для файла на диске.");
+        "Откройте его через word_live_open_document, создайте новый через word_live_create_document или используйте word_file_* для файла на диске.");
 
     public static OfficeMcpException FileLockedByWord(string path) => new(
         OfficeErrorCode.FileLockedByWord,
@@ -156,15 +167,31 @@ public sealed class OfficeMcpException : McpException
     public static OfficeMcpException DocumentNeverSaved(string document) => new(
         OfficeErrorCode.DocumentNeverSaved,
         $"Документ '{document}' ещё ни разу не сохранялся на диск.",
-        "Сохраните его в Word вручную или создайте файл через word_file_create_document.");
+        "Передайте path в word_live_save (сохранить как) или сохраните документ в Word вручную.");
 
     public static OfficeMcpException WordFileNotFound(string path) => new(
         OfficeErrorCode.FileNotFound,
         $"Файл '{path}' не найден.",
-        "Проверьте путь или создайте документ через word_file_create_document.");
+        "Проверьте путь или создайте документ через word_file_create_document / word_live_create_document.");
 
     public static OfficeMcpException WordFileAlreadyExists(string path) => new(
         OfficeErrorCode.FileAlreadyExists,
         $"Файл '{path}' уже существует.",
         "Выберите другой путь или работайте с существующим файлом через word_file_read_text / word_live_open_document.");
+
+    public static OfficeMcpException FileAccessDenied(string path) => new(
+        OfficeErrorCode.FileAccessDenied,
+        $"Нет доступа к файлу '{path}': не хватает прав или установлен атрибут «только чтение».",
+        "Проверьте права доступа к файлу и каталогу, снимите атрибут «только чтение».");
+
+    public static OfficeMcpException FileIoError(string path, Exception inner) => new(
+        OfficeErrorCode.FileIoError,
+        $"Ошибка ввода-вывода при работе с файлом '{path}': {inner.Message}",
+        "Проверьте свободное место на диске и доступность каталога.",
+        inner);
+
+    public static OfficeMcpException FileConflict(string path) => new(
+        OfficeErrorCode.FileConflict,
+        $"Файл '{path}' был изменён во время редактирования: запись отклонена, чтобы не потерять подтверждённые правки.",
+        "Повторите операцию, чтобы работать с актуальным содержимым файла.");
 }

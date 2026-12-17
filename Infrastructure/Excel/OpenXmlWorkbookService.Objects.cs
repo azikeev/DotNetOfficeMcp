@@ -1,3 +1,4 @@
+using OfficeDotNetMCP.Infrastructure.Io;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -29,94 +30,88 @@ public sealed partial class OpenXmlWorkbookService
         }
 
         var full = paths.ValidateExistingFile(path);
-        using var doc = OpenWrite(full);
-        var wsPart = GetWorksheetPart(doc, sheet, path);
-        var worksheet = wsPart.Worksheet!;
-        var sheetData = EnsureSheetData(wsPart);
-        var sheetLabel = SheetNameOf(doc, wsPart);
-
-        foreach (var existing in TablesOnSheet(wsPart))
+        return AtomicFile.Edit(full, tmp =>
         {
-            if (Overlaps(RangeRef.Parse(existing.Reference!.Value!), bounds))
-            {
-                throw OfficeMcpException.InvalidData($"диапазон пересекается с таблицей '{existing.Name}'");
-            }
-        }
-
-        if (!hasHeader)
-        {
-            if (bounds.End.Row >= CellRef.MaxRow)
-            {
-                throw OfficeMcpException.InvalidRange(range, "вставка строки заголовков выходит за пределы листа");
-            }
+            using var doc = OpenWrite(tmp);
+            var wsPart = GetWorksheetPart(doc, sheet, path);
+            var worksheet = wsPart.Worksheet!;
+            var sheetData = EnsureSheetData(wsPart);
+            var sheetLabel = SheetNameOf(doc, wsPart);
 
             foreach (var existing in TablesOnSheet(wsPart))
             {
-                var tableBounds = RangeRef.Parse(existing.Reference!.Value!);
-                if (tableBounds.Start.Row <= bounds.Start.Row && tableBounds.End.Row >= bounds.Start.Row)
+                if (Overlaps(RangeRef.Parse(existing.Reference!.Value!), bounds))
                 {
-                    throw OfficeMcpException.InvalidData($"вставка строки заголовков попадает внутрь таблицы '{existing.Name}'");
-                }
-
-                if (tableBounds.Start.Row >= bounds.Start.Row)
-                {
-                    ShiftTable(existing, 1);
+                    throw OfficeMcpException.InvalidData($"диапазон пересекается с таблицей '{existing.Name}'");
                 }
             }
 
-            ShiftCells(sheetData, rows: true, insert: true, start: bounds.Start.Row, count: 1);
-            ShiftMerges(worksheet, rows: true, insert: true, start: bounds.Start.Row, count: 1);
-            bounds = new RangeRef(bounds.Start, new CellRef(bounds.End.Row + 1, bounds.End.Column));
-        }
+            if (!hasHeader)
+            {
+                if (bounds.End.Row >= CellRef.MaxRow)
+                {
+                    throw OfficeMcpException.InvalidRange(range, "вставка строки заголовков выходит за пределы листа");
+                }
 
-        var taken = CollectWorkbookNames(doc);
-        var tableName = name ?? GenerateTableName(taken);
-        if (taken.Contains(tableName))
-        {
-            throw OfficeMcpException.InvalidName(tableName, "имя уже занято таблицей или именем диапазона");
-        }
+                CheckBandEdit(wsPart, rows: true, insert: true, start: bounds.Start.Row, count: 1);
+                ShiftCells(sheetData, rows: true, insert: true, start: bounds.Start.Row, count: 1);
+                ShiftMerges(worksheet, rows: true, insert: true, start: bounds.Start.Row, count: 1);
+                ApplyBandEdit(wsPart, rows: true, insert: true, start: bounds.Start.Row, count: 1);
+                bounds = new RangeRef(bounds.Start, new CellRef(bounds.End.Row + 1, bounds.End.Column));
+            }
 
-        var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
-        var headers = ReadTableHeaders(sheetData, sharedStrings, bounds, hasHeader);
-        for (var c = 0; c < headers.Length; c++)
-        {
-            var cellRef = new CellRef(bounds.Start.Row, bounds.Start.Column + c);
-            WriteTextPreservingStyle(sheetData, cellRef, headers[c]);
-        }
+            var taken = CollectWorkbookNames(doc);
+            var tableName = name ?? GenerateTableName(taken);
+            if (taken.Contains(tableName))
+            {
+                throw OfficeMcpException.InvalidName(tableName, "имя уже занято таблицей или именем диапазона");
+            }
 
-        var tableId = NextTableId(doc);
-        var tablePart = wsPart.AddNewPart<TableDefinitionPart>();
-        var table = new Table
-        {
-            Id = tableId,
-            Name = tableName,
-            DisplayName = tableName,
-            Reference = bounds.Address,
-            TotalsRowShown = false,
-        };
-        table.AppendChild(new AutoFilter { Reference = bounds.Address });
-        var columns = new TableColumns { Count = (uint)headers.Length };
-        for (var c = 0; c < headers.Length; c++)
-        {
-            columns.AppendChild(new TableColumn { Id = (uint)(c + 1), Name = headers[c] });
-        }
+            var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
+            var headers = ReadTableHeaders(sheetData, sharedStrings, bounds, hasHeader);
+            for (var c = 0; c < headers.Length; c++)
+            {
+                var cellRef = new CellRef(bounds.Start.Row, bounds.Start.Column + c);
+                WriteTextPreservingStyle(sheetData, cellRef, headers[c]);
+            }
 
-        table.AppendChild(columns);
-        table.AppendChild(new TableStyleInfo { Name = styleName, ShowRowStripes = true });
-        tablePart.Table = table;
+            var tableId = NextTableId(doc);
+            var tablePart = wsPart.AddNewPart<TableDefinitionPart>();
+            var table = new Table
+            {
+                Id = tableId,
+                Name = tableName,
+                DisplayName = tableName,
+                Reference = bounds.Address,
+                TotalsRowShown = false,
+            };
+            table.AppendChild(new AutoFilter { Reference = bounds.Address });
+            var columns = new TableColumns { Count = (uint)headers.Length };
+            for (var c = 0; c < headers.Length; c++)
+            {
+                columns.AppendChild(new TableColumn { Id = (uint)(c + 1), Name = headers[c] });
+            }
 
-        var tableParts = worksheet.GetFirstChild<TableParts>();
-        if (tableParts is null)
-        {
-            tableParts = new TableParts();
-            InsertBefore(worksheet, tableParts, typeof(ExtensionList));
-        }
+            table.AppendChild(columns);
+            table.AppendChild(new TableStyleInfo { Name = styleName, ShowRowStripes = true });
+            tablePart.Table = table;
 
-        tableParts.AppendChild(new TablePart { Id = wsPart.GetIdOfPart(tablePart) });
-        tableParts.Count = (uint)tableParts.ChildElements.Count;
+            var tableParts = worksheet.GetFirstChild<TableParts>();
+            if (tableParts is null)
+            {
+                tableParts = new TableParts();
+                InsertBefore(worksheet, tableParts, typeof(ExtensionList));
+            }
 
-        worksheet.Save();
-        return DescribeTable(sheetLabel, table);
+            tableParts.AppendChild(new TablePart { Id = wsPart.GetIdOfPart(tablePart) });
+            tableParts.Count = (uint)tableParts.ChildElements.Count;
+
+            worksheet.Save();
+            var changes = new WorkbookChanges();
+            changes.AddRange(sheetLabel, bounds);
+            FinishChanges(doc, changes);
+            return DescribeTable(sheetLabel, table);
+        });
     }
 
     public TableInfo[] ListTables(string path, string? sheet = null)
@@ -150,162 +145,177 @@ public sealed partial class OpenXmlWorkbookService
     public TableInfo AddTableRow(string path, string table, JsonElement[]? values = null)
     {
         var full = paths.ValidateExistingFile(path);
-        using var doc = OpenWrite(full);
-        var (wsPart, tablePart, definition) = FindTable(doc, table);
-        var columns = definition.TableColumns!.Elements<TableColumn>().ToArray();
-        if (values is not null && values.Length != columns.Length)
+        return AtomicFile.Edit(full, tmp =>
         {
-            throw OfficeMcpException.InvalidData($"ожидается {columns.Length} значений (по числу столбцов таблицы), получено {values.Length}");
-        }
-
-        var bounds = RangeRef.Parse(definition.Reference!.Value!);
-        var sheetData = EnsureSheetData(wsPart);
-        var hasTotals = definition.TotalsRowCount?.Value > 0;
-        var targetRow = hasTotals ? bounds.End.Row : bounds.End.Row + 1;
-        if (targetRow > CellRef.MaxRow)
-        {
-            throw OfficeMcpException.InvalidRange(definition.Reference!.Value!, "новая строка выходит за пределы листа");
-        }
-
-        if (hasTotals)
-        {
-            ShiftCells(sheetData, rows: true, insert: true, start: bounds.End.Row, count: 1);
-            ShiftMerges(wsPart.Worksheet!, rows: true, insert: true, start: bounds.End.Row, count: 1);
-        }
-
-        for (var c = 0; c < columns.Length; c++)
-        {
-            var value = values is null ? null : JsonCell.ToClr(values[c]);
-            var cellRef = new CellRef(targetRow, bounds.Start.Column + c);
-            var existing = FindCell(sheetData, cellRef);
-            var cell = BuildCell(cellRef.Address, value);
-            if (existing?.StyleIndex is not null)
+            using var doc = OpenWrite(tmp);
+            var (wsPart, tablePart, definition) = FindTable(doc, table);
+            var columns = definition.TableColumns!.Elements<TableColumn>().ToArray();
+            if (values is not null && values.Length != columns.Length)
             {
-                cell.StyleIndex = (UInt32Value)existing.StyleIndex.Value;
+                throw OfficeMcpException.InvalidData($"ожидается {columns.Length} значений (по числу столбцов таблицы), получено {values.Length}");
             }
 
-            UpsertCell(sheetData, cellRef, cell);
-        }
+            var bounds = RangeRef.Parse(definition.Reference!.Value!);
+            var sheetData = EnsureSheetData(wsPart);
+            var hasTotals = definition.TotalsRowCount?.Value > 0;
+            var targetRow = hasTotals ? bounds.End.Row : bounds.End.Row + 1;
+            if (targetRow > CellRef.MaxRow)
+            {
+                throw OfficeMcpException.InvalidRange(definition.Reference!.Value!, "новая строка выходит за пределы листа");
+            }
 
-        if (!hasTotals)
-        {
-            bounds = new RangeRef(bounds.Start, new CellRef(bounds.End.Row + 1, bounds.End.Column));
-            definition.Reference = bounds.Address;
+            var newRowBounds = RangeRef.FromDimensions(new CellRef(targetRow, bounds.Start.Column), 1, columns.Length);
+            if (hasTotals)
+            {
+                // Make room above the totals row; the totals formula moves down intact and the table grows.
+                CheckBandEdit(wsPart, rows: true, insert: true, start: bounds.End.Row, count: 1, growingTable: definition);
+                ShiftCells(sheetData, rows: true, insert: true, start: bounds.End.Row, count: 1);
+                ShiftMerges(wsPart.Worksheet!, rows: true, insert: true, start: bounds.End.Row, count: 1);
+                ApplyBandEdit(wsPart, rows: true, insert: true, start: bounds.End.Row, count: 1, growingTable: definition);
+            }
+            else
+            {
+                CheckAddRowTarget(wsPart, sheetData, newRowBounds, definition);
+            }
+
+            for (var c = 0; c < columns.Length; c++)
+            {
+                var value = values is null ? null : JsonCell.ToClr(values[c]);
+                var cellRef = new CellRef(targetRow, bounds.Start.Column + c);
+                var existing = FindCell(sheetData, cellRef);
+                var cell = BuildCell(cellRef.Address, value);
+                if (existing?.StyleIndex is not null)
+                {
+                    cell.StyleIndex = (UInt32Value)existing.StyleIndex.Value;
+                }
+
+                UpsertCell(sheetData, cellRef, cell);
+            }
+
+            var grown = new RangeRef(bounds.Start, new CellRef(bounds.End.Row + 1, bounds.End.Column));
+            definition.Reference = grown.Address;
             if (definition.GetFirstChild<AutoFilter>() is { } autoFilter)
             {
-                autoFilter.Reference = bounds.Address;
+                // The filter spans header + data only; a totals row stays outside it.
+                var filterEnd = hasTotals ? grown.End.Row - 1 : grown.End.Row;
+                autoFilter.Reference = new RangeRef(grown.Start, new CellRef(filterEnd, grown.End.Column)).Address;
             }
-        }
 
-        definition.Save();
-        wsPart.Worksheet!.Save();
-        return DescribeTable(SheetNameOf(doc, wsPart), definition);
+            definition.Save();
+            wsPart.Worksheet!.Save();
+            var sheetName = SheetNameOf(doc, wsPart);
+            var changes = new WorkbookChanges();
+            changes.AddRange(sheetName, newRowBounds);
+            FinishChanges(doc, changes);
+            return DescribeTable(sheetName, definition);
+        });
     }
 
     public bool SetComment(string path, string sheet, string cell, string? text, string? author = null)
     {
         var cellRef = CellRef.Parse(cell);
         var full = paths.ValidateExistingFile(path);
-        using var doc = OpenWrite(full);
-        var wsPart = GetWorksheetPart(doc, sheet, path);
-        var worksheet = wsPart.Worksheet!;
-        var commentsPart = wsPart.WorksheetCommentsPart;
-
-        if (string.IsNullOrEmpty(text))
+        return AtomicFile.Edit(full, tmp =>
         {
-            if (commentsPart is null)
+            using var doc = OpenWrite(tmp);
+            var wsPart = GetWorksheetPart(doc, sheet, path);
+            var worksheet = wsPart.Worksheet!;
+            var commentsPart = wsPart.WorksheetCommentsPart;
+
+            if (string.IsNullOrEmpty(text))
             {
+                if (commentsPart is null)
+                {
+                    return false;
+                }
+
+                var list = commentsPart.Comments?.GetFirstChild<CommentList>();
+                var comment = list?.Elements<Comment>()
+                    .FirstOrDefault(c => string.Equals(c.Reference?.Value, cellRef.Address, StringComparison.OrdinalIgnoreCase));
+                if (comment is null)
+                {
+                    return false;
+                }
+
+                comment.Remove();
+                if (list!.ChildElements.Count == 0)
+                {
+                    wsPart.DeletePart(commentsPart);
+                }
+                else
+                {
+                    commentsPart.Comments!.Save();
+                }
+
+                UpdateNoteShape(wsPart, cellRef, remove: true);
+                worksheet.Save();
                 return false;
             }
 
-            var list = commentsPart.Comments?.GetFirstChild<CommentList>();
-            var comment = list?.Elements<Comment>()
+            commentsPart ??= wsPart.AddNewPart<WorksheetCommentsPart>();
+            var comments = commentsPart.Comments ??= new Comments();
+            var authors = comments.GetFirstChild<Authors>();
+            if (authors is null)
+            {
+                authors = new Authors();
+                comments.InsertAt(authors, 0);
+            }
+
+            var authorName = string.IsNullOrEmpty(author) ? DefaultCommentAuthor : author;
+            uint authorId = 0;
+            var found = false;
+            foreach (var a in authors.Elements<Author>())
+            {
+                if (string.Equals(a.Text, authorName, StringComparison.Ordinal))
+                {
+                    found = true;
+                    break;
+                }
+
+                authorId++;
+            }
+
+            if (!found)
+            {
+                authors.AppendChild(new Author { Text = authorName });
+            }
+
+            var commentList = comments.GetFirstChild<CommentList>();
+            if (commentList is null)
+            {
+                commentList = new CommentList();
+                comments.AppendChild(commentList);
+            }
+
+            var existingComment = commentList.Elements<Comment>()
                 .FirstOrDefault(c => string.Equals(c.Reference?.Value, cellRef.Address, StringComparison.OrdinalIgnoreCase));
-            if (comment is null)
+            if (existingComment is not null)
             {
-                return false;
-            }
-
-            comment.Remove();
-            if (list!.ChildElements.Count == 0)
-            {
-                wsPart.DeletePart(commentsPart);
-                RemoveLegacyDrawing(wsPart);
+                existingComment.AuthorId = authorId;
+                existingComment.RemoveAllChildren<CommentText>();
+                existingComment.AppendChild(new CommentText(new Text(text)));
             }
             else
             {
-                commentsPart.Comments!.Save();
-                WriteCommentVml(wsPart, list.Elements<Comment>());
+                var newComment = new Comment { Reference = cellRef.Address, AuthorId = authorId };
+                newComment.AppendChild(new CommentText(new Text(text)));
+                var next = commentList.Elements<Comment>()
+                    .FirstOrDefault(c => CommentSortKey(c.Reference!.Value!) > CommentSortKey(cellRef.Address));
+                if (next is null)
+                {
+                    commentList.AppendChild(newComment);
+                }
+                else
+                {
+                    commentList.InsertBefore(newComment, next);
+                }
             }
 
+            comments.Save();
+            UpdateNoteShape(wsPart, cellRef, remove: false);
             worksheet.Save();
-            return false;
-        }
-
-        commentsPart ??= wsPart.AddNewPart<WorksheetCommentsPart>();
-        var comments = commentsPart.Comments ??= new Comments();
-        var authors = comments.GetFirstChild<Authors>();
-        if (authors is null)
-        {
-            authors = new Authors();
-            comments.InsertAt(authors, 0);
-        }
-
-        var authorName = string.IsNullOrEmpty(author) ? DefaultCommentAuthor : author;
-        uint authorId = 0;
-        var found = false;
-        foreach (var a in authors.Elements<Author>())
-        {
-            if (string.Equals(a.Text, authorName, StringComparison.Ordinal))
-            {
-                found = true;
-                break;
-            }
-
-            authorId++;
-        }
-
-        if (!found)
-        {
-            authors.AppendChild(new Author { Text = authorName });
-        }
-
-        var commentList = comments.GetFirstChild<CommentList>();
-        if (commentList is null)
-        {
-            commentList = new CommentList();
-            comments.AppendChild(commentList);
-        }
-
-        var existingComment = commentList.Elements<Comment>()
-            .FirstOrDefault(c => string.Equals(c.Reference?.Value, cellRef.Address, StringComparison.OrdinalIgnoreCase));
-        if (existingComment is not null)
-        {
-            existingComment.AuthorId = authorId;
-            existingComment.RemoveAllChildren<CommentText>();
-            existingComment.AppendChild(new CommentText(new Text(text)));
-        }
-        else
-        {
-            var newComment = new Comment { Reference = cellRef.Address, AuthorId = authorId };
-            newComment.AppendChild(new CommentText(new Text(text)));
-            var next = commentList.Elements<Comment>()
-                .FirstOrDefault(c => CommentSortKey(c.Reference!.Value!) > CommentSortKey(cellRef.Address));
-            if (next is null)
-            {
-                commentList.AppendChild(newComment);
-            }
-            else
-            {
-                commentList.InsertBefore(newComment, next);
-            }
-        }
-
-        comments.Save();
-        WriteCommentVml(wsPart, commentList.Elements<Comment>());
-        EnsureLegacyDrawing(worksheet, wsPart);
-        worksheet.Save();
-        return true;
+            return true;
+        });
     }
 
     public CommentInfo[] GetComments(string path, string? sheet = null)
@@ -350,89 +360,107 @@ public sealed partial class OpenXmlWorkbookService
     {
         var cellRef = CellRef.Parse(cell);
         var full = paths.ValidateExistingFile(path);
-        using var doc = OpenWrite(full);
-        var wsPart = GetWorksheetPart(doc, sheet, path);
-        var worksheet = wsPart.Worksheet!;
-        var sheetData = EnsureSheetData(wsPart);
-
-        var hyperlinks = worksheet.GetFirstChild<Hyperlinks>();
-        var existing = hyperlinks?.Elements<Hyperlink>()
-            .FirstOrDefault(h => string.Equals(h.Reference?.Value, cellRef.Address, StringComparison.OrdinalIgnoreCase));
-        if (existing is not null)
+        return AtomicFile.Edit(full, tmp =>
         {
-            if (existing.Id?.Value is { Length: > 0 } relId)
+            using var doc = OpenWrite(tmp);
+            var wsPart = GetWorksheetPart(doc, sheet, path);
+            var worksheet = wsPart.Worksheet!;
+            var sheetData = EnsureSheetData(wsPart);
+
+            var hyperlinks = worksheet.GetFirstChild<Hyperlinks>();
+            var existing = hyperlinks?.Elements<Hyperlink>()
+                .FirstOrDefault(h => string.Equals(h.Reference?.Value, cellRef.Address, StringComparison.OrdinalIgnoreCase));
+            if (existing is not null)
             {
-                wsPart.DeleteReferenceRelationship(relId);
+                // Excel shares one relationship between cells with the same target: only the last
+                // user of the relId may delete it, otherwise the other cells keep a dangling r:id.
+                if (existing.Id?.Value is { Length: > 0 } relId
+                    && !hyperlinks!.Elements<Hyperlink>().Any(h => !ReferenceEquals(h, existing) && h.Id?.Value == relId))
+                {
+                    wsPart.DeleteReferenceRelationship(relId);
+                }
+
+                existing.Remove();
             }
 
-            existing.Remove();
-        }
-
-        if (string.IsNullOrEmpty(url))
-        {
-            if (hyperlinks is not null && hyperlinks.ChildElements.Count == 0)
+            if (string.IsNullOrEmpty(url))
             {
-                hyperlinks.Remove();
+                if (hyperlinks is not null && hyperlinks.ChildElements.Count == 0)
+                {
+                    hyperlinks.Remove();
+                }
+
+                worksheet.Save();
+                return false;
+            }
+
+            Hyperlink hyperlink;
+            if (url.StartsWith('#'))
+            {
+                var location = url[1..];
+                if (location.Length == 0)
+                {
+                    throw OfficeMcpException.InvalidData("внутренняя ссылка '#' не содержит адреса");
+                }
+
+                hyperlink = new Hyperlink { Reference = cellRef.Address, Location = location };
+            }
+            else
+            {
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                {
+                    throw OfficeMcpException.InvalidData($"некорректный URL: '{url}'");
+                }
+
+                var relationship = wsPart.AddHyperlinkRelationship(uri, true);
+                hyperlink = new Hyperlink { Reference = cellRef.Address, Id = relationship.Id };
+            }
+
+            if (tooltip is not null)
+            {
+                hyperlink.Tooltip = tooltip;
+            }
+
+            if (display is not null)
+            {
+                hyperlink.Display = display;
+            }
+
+            if (hyperlinks is null)
+            {
+                hyperlinks = new Hyperlinks();
+                InsertBefore(worksheet, hyperlinks,
+                    typeof(PrintOptions), typeof(PageMargins), typeof(PageSetup), typeof(HeaderFooter),
+                    typeof(RowBreaks), typeof(ColumnBreaks), typeof(CustomProperties), typeof(CellWatches),
+                    typeof(IgnoredErrors), typeof(Drawing), typeof(LegacyDrawing), typeof(Picture),
+                    typeof(OleObjects), typeof(TableParts), typeof(ExtensionList));
+            }
+
+            hyperlinks.AppendChild(hyperlink);
+
+            // Without an explicit caption, keep whatever the cell already holds (formula, number, boolean);
+            // only an empty cell gets the URL substituted as text. An explicit caption is always literal.
+            var current = FindCell(sheetData, cellRef);
+            var hasContent = current is not null
+                && (current.CellFormula is not null || current.CellValue is not null || current.InlineString is not null);
+            var text = display ?? (hasContent ? null : url.StartsWith('#') ? url[1..] : url);
+            var textChanged = false;
+            if (!string.IsNullOrEmpty(text))
+            {
+                WriteTextPreservingStyle(sheetData, cellRef, text);
+                textChanged = true;
             }
 
             worksheet.Save();
-            return false;
-        }
-
-        Hyperlink hyperlink;
-        if (url.StartsWith('#'))
-        {
-            var location = url[1..];
-            if (location.Length == 0)
+            if (textChanged)
             {
-                throw OfficeMcpException.InvalidData("внутренняя ссылка '#' не содержит адреса");
+                var changes = new WorkbookChanges();
+                changes.AddCell(SheetNameOf(doc, wsPart), cellRef.Address);
+                FinishChanges(doc, changes);
             }
 
-            hyperlink = new Hyperlink { Reference = cellRef.Address, Location = location };
-        }
-        else
-        {
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
-            {
-                throw OfficeMcpException.InvalidData($"некорректный URL: '{url}'");
-            }
-
-            var relationship = wsPart.AddHyperlinkRelationship(uri, true);
-            hyperlink = new Hyperlink { Reference = cellRef.Address, Id = relationship.Id };
-        }
-
-        if (tooltip is not null)
-        {
-            hyperlink.Tooltip = tooltip;
-        }
-
-        if (display is not null)
-        {
-            hyperlink.Display = display;
-        }
-
-        if (hyperlinks is null)
-        {
-            hyperlinks = new Hyperlinks();
-            InsertBefore(worksheet, hyperlinks,
-                typeof(PrintOptions), typeof(PageMargins), typeof(PageSetup), typeof(HeaderFooter),
-                typeof(RowBreaks), typeof(ColumnBreaks), typeof(CustomProperties), typeof(CellWatches),
-                typeof(IgnoredErrors), typeof(Drawing), typeof(LegacyDrawing), typeof(Picture),
-                typeof(OleObjects), typeof(TableParts), typeof(ExtensionList));
-        }
-
-        hyperlinks.AppendChild(hyperlink);
-
-        var text = display ?? (FindCell(sheetData, cellRef) is { } current && ReadValue(current, doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable) is { } value
-            ? Convert.ToString(value, CultureInfo.InvariantCulture)
-            : url.StartsWith('#') ? url[1..] : url);
-        if (!string.IsNullOrEmpty(text))
-        {
-            WriteTextPreservingStyle(sheetData, cellRef, text);
-        }
-
-        worksheet.Save();
-        return true;
+            return true;
+        });
     }
 
     private static void ValidateTableStyle(string style)
@@ -530,7 +558,7 @@ public sealed partial class OpenXmlWorkbookService
     private static void WriteTextPreservingStyle(SheetData sheetData, CellRef cellRef, string text)
     {
         var existing = FindCell(sheetData, cellRef);
-        var cell = BuildCell(cellRef.Address, text);
+        var cell = BuildCell(cellRef.Address, new LiteralText(text));
         if (existing?.StyleIndex is not null)
         {
             cell.StyleIndex = (UInt32Value)existing.StyleIndex.Value;
@@ -584,68 +612,6 @@ public sealed partial class OpenXmlWorkbookService
     {
         var cell = CellRef.Parse(reference);
         return (long)cell.Row * CellRef.MaxColumn + cell.Column;
-    }
-
-    private static void EnsureLegacyDrawing(Worksheet worksheet, WorksheetPart wsPart)
-    {
-        var vmlPart = wsPart.VmlDrawingParts.FirstOrDefault();
-        if (vmlPart is null)
-        {
-            return;
-        }
-
-        var legacy = worksheet.GetFirstChild<LegacyDrawing>();
-        if (legacy is null)
-        {
-            legacy = new LegacyDrawing();
-            InsertBefore(worksheet, legacy,
-                typeof(LegacyDrawingHeaderFooter), typeof(Picture), typeof(OleObjects),
-                typeof(TableParts), typeof(ExtensionList));
-        }
-
-        legacy.Id = wsPart.GetIdOfPart(vmlPart);
-    }
-
-    private static void RemoveLegacyDrawing(WorksheetPart wsPart)
-    {
-        wsPart.Worksheet!.GetFirstChild<LegacyDrawing>()?.Remove();
-        foreach (var vmlPart in wsPart.VmlDrawingParts.ToArray())
-        {
-            wsPart.DeletePart(vmlPart);
-        }
-    }
-
-    /// <summary>
-    /// Regenerates the whole VML drawing from the comment list: Excel renders legacy notes
-    /// only when each comment has a matching hidden Note shape with a cell anchor.
-    /// </summary>
-    private static void WriteCommentVml(WorksheetPart wsPart, IEnumerable<Comment> comments)
-    {
-        var vmlPart = wsPart.VmlDrawingParts.FirstOrDefault() ?? wsPart.AddNewPart<VmlDrawingPart>();
-        var builder = new StringBuilder();
-        builder.Append("""
-            <xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">
-            <o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout>
-            <v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>
-            """);
-        var index = 0;
-        foreach (var comment in comments)
-        {
-            var cell = CellRef.Parse(comment.Reference!.Value!);
-            var row0 = cell.Row - 1;
-            var col0 = cell.Column - 1;
-            var anchor = $"{cell.Column}, 15, {row0}, 10, {cell.Column + 2}, 15, {row0 + 4}, 2";
-            builder.Append(CultureInfo.InvariantCulture,
-                $"""
-                <v:shape id="_x0000_s{1025 + index}" type="#_x0000_t202" style="position:absolute;margin-left:{col0 * 48}pt;margin-top:{row0 * 15}pt;width:144pt;height:84pt;z-index:{index + 1};visibility:hidden" fillcolor="#ffffe1" o:insetmode="auto"><v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/><v:path o:connecttype="none"/><v:textbox style="mso-direction-alt:auto"><div style="text-align:left"></div></v:textbox><x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>{anchor}</x:Anchor><x:AutoFill>False</x:AutoFill><x:Row>{row0}</x:Row><x:Column>{col0}</x:Column></x:ClientData></v:shape>
-                """);
-            index++;
-        }
-
-        builder.Append("</xml>");
-        using var stream = vmlPart.GetStream(FileMode.Create);
-        var bytes = Encoding.UTF8.GetBytes(builder.ToString());
-        stream.Write(bytes, 0, bytes.Length);
     }
 
     private static void InsertBefore(OpenXmlElement parent, OpenXmlElement child, params Type[] laterTypes)

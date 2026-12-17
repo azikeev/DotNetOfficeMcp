@@ -68,9 +68,10 @@ public sealed class WordFileTools(OpenXmlDocumentService documents)
 
     [McpServerTool(Name = "word_file_replace_text", Idempotent = false)]
     [Description("Replace text within paragraphs of a .docx file on disk. Returns the replacement count and " +
-                 "positions (paragraph index + character offset). matchCase/wholeWord optional; maxReplacements " +
-                 "caps the total. Replacement rebuilds runs of affected paragraphs: formatting is normalized to " +
-                 "the first run and hyperlinks inside them are dropped. find/replace must not contain line breaks.")]
+                 "positions (paragraph index + character offset in the original paragraph text, before any " +
+                 "replacements). matchCase/wholeWord optional; maxReplacements " +
+                 "caps the total. Replacement edits text in place: per-run formatting, hyperlinks, bookmarks, " +
+                 "fields, comments and images are preserved. find/replace must not contain line breaks.")]
     public ReplaceResult ReplaceText(
         [Description("Path of the .docx file")] string path,
         [Description("Text to find (non-empty, no line breaks)")] string find,
@@ -85,7 +86,8 @@ public sealed class WordFileTools(OpenXmlDocumentService documents)
                  "Character attributes (bold/italic/underline/size/color/font) apply to charStart..charEnd " +
                  "(0-based, end exclusive; default: whole paragraph); color is hex RRGGBB, size in points. " +
                  "Paragraph attributes: alignment (left/center/right/justify), style (canonical name), " +
-                 "spaceBefore/spaceAfter (points), lineSpacing (multiple, e.g. 1.5), list (bullet/number/none). " +
+                 "spaceBefore/spaceAfter (points), lineSpacing (multiple, e.g. 1.5), list (bullet/number/none), " +
+                 "keepWithNext (keep on the same page as the next paragraph), keepTogether (no page break inside). " +
                  "Text inside hyperlinks/fields is not reformatted. Fails if the file is locked by Word.")]
     public FormatResult SetFormat(
         [Description("Path of the .docx file")] string path,
@@ -103,9 +105,11 @@ public sealed class WordFileTools(OpenXmlDocumentService documents)
         [Description("Space before paragraph in points")] double? spaceBefore = null,
         [Description("Space after paragraph in points")] double? spaceAfter = null,
         [Description("Line spacing multiple (0.5-10, e.g. 1.5)")] double? lineSpacing = null,
-        [Description("bullet | number | none")] string? list = null) =>
+        [Description("bullet | number | none")] string? list = null,
+        [Description("Keep paragraph on the same page as the next paragraph")] bool? keepWithNext = null,
+        [Description("Keep all lines of the paragraph on one page")] bool? keepTogether = null) =>
         documents.SetFormat(path, paragraphIndex, charStart, charEnd,
-            new WordFormatSpec(bold, italic, underline, size, color, font, alignment, style, spaceBefore, spaceAfter, lineSpacing, list));
+            new WordFormatSpec(bold, italic, underline, size, color, font, alignment, style, spaceBefore, spaceAfter, lineSpacing, list, keepWithNext, keepTogether));
 
     [McpServerTool(Name = "word_file_set_header_footer", Idempotent = false)]
     [Description("Set the default header or footer of a .docx file on disk (single-section documents). " +
@@ -150,7 +154,11 @@ public sealed class WordFileTools(OpenXmlDocumentService documents)
     [McpServerTool(Name = "word_file_read_table", ReadOnly = true, Idempotent = true)]
     [Description("Read a table of a .docx file on disk by 1-based index among top-level tables. " +
                  "Returns physical cells per row (merged cells are not expanded into a logical grid). " +
-                 "Line breaks inside a cell are returned as \\n.")]
+                 "Line breaks inside a cell are returned as \\n. Text inside block content controls " +
+                 "(w:sdt) and customXml blocks (w:customXml) is included in document order; " +
+                 "nested tables and text boxes are excluded. " +
+                 "Fails with InvalidData if a cell holds an unrecognized Word-form block control " +
+                 "whose text cannot be read fully.")]
     public ReadTableResult ReadTable(
         [Description("Path of the .docx file")] string path,
         [Description("1-based table index")] int tableIndex) =>
@@ -158,8 +166,15 @@ public sealed class WordFileTools(OpenXmlDocumentService documents)
 
     [McpServerTool(Name = "word_file_write_table", Idempotent = false)]
     [Description("Write to a table of a .docx file on disk. Exactly one operation: row+col+text " +
-                 "(1-based, replaces the cell text; empty text clears it; the first run's formatting " +
+                 "(1-based, replaces the cell text; empty text clears it; existing run formatting " +
                  "is kept) or appendRows (rectangular rows with the table's column count). " +
+                 "When the cell owns a field or a hyperlink, the new text is placed OUTSIDE the " +
+                 "wrappers: a text-only hyperlink is removed, a hyperlink wrapping a drawing or " +
+                 "bookmark/comment anchor is kept without its old label, and the new run inherits " +
+                 "the formatting of the first run with visible text (direct w:vanish; an explicit " +
+                 "val=false is visible). Mixed hidden/visible text is never hidden: the new text " +
+                 "takes the first VISIBLE fragment's formatting. A fully hidden cell keeps its " +
+                 "hidden formatting — intentionally hidden data is not revealed. " +
                  "Fails if the file is locked by Word.")]
     public WriteTableResult WriteTable(
         [Description("Path of the .docx file")] string path,
@@ -214,10 +229,12 @@ public sealed class WordFileTools(OpenXmlDocumentService documents)
     [McpServerTool(Name = "word_file_get_comments", ReadOnly = true, Idempotent = true)]
     [Description("List comments of a .docx file on disk anchored to top-level body paragraphs: id, " +
                  "paragraph index, char range (0-based, end exclusive), author, date (ISO 8601 UTC) and text. " +
-                 "Optionally restrict to one paragraph. \\n in text separates comment paragraphs.")]
+                 "endParagraphIndex is the range's final paragraph (ranges may span paragraphs); " +
+                 "charStart is -1 when the start anchor was deleted. The paragraph filter matches every " +
+                 "paragraph the range spans. \\n in text separates comment paragraphs.")]
     public object GetComments(
         [Description("Path of the .docx file")] string path,
-        [Description("Restrict to this 1-based paragraph index (all when omitted)")] int? paragraphIndex = null) =>
+        [Description("Restrict to comments spanning this 1-based paragraph index (all when omitted)")] int? paragraphIndex = null) =>
         new { comments = documents.GetComments(path, paragraphIndex) };
 
     [McpServerTool(Name = "word_file_set_comment", Destructive = true, Idempotent = true)]

@@ -5,6 +5,8 @@ using OfficeDotNetMCP.Infrastructure.Office;
 using ExcelApplication = Microsoft.Office.Interop.Excel.Application;
 using ExcelWorkbook = Microsoft.Office.Interop.Excel.Workbook;
 using ExcelWorksheet = Microsoft.Office.Interop.Excel.Worksheet;
+using XlFileFormat = Microsoft.Office.Interop.Excel.XlFileFormat;
+using XlWBATemplate = Microsoft.Office.Interop.Excel.XlWBATemplate;
 
 namespace OfficeDotNetMCP.Infrastructure.Excel;
 
@@ -69,6 +71,132 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
         }, cancellationToken);
     }
 
+    public Task<WorkbookInfo> CreateWorkbookAsync(string? path = null, IReadOnlyList<SheetSeed>? sheets = null,
+        CancellationToken cancellationToken = default)
+    {
+        string? full = null;
+        if (path is not null)
+        {
+            full = paths.ValidateFilePath(path);
+            if (File.Exists(full))
+            {
+                throw OfficeMcpException.FileAlreadyExists(full);
+            }
+        }
+
+        var seeds = sheets is null or { Count: 0 } ? [new SheetSeed("Sheet1")] : sheets;
+        foreach (var seed in seeds)
+        {
+            OpenXmlWorkbookService.ValidateSheetName(seed.Name);
+        }
+
+        if (seeds.Select(s => s.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != seeds.Count)
+        {
+            throw OfficeMcpException.InvalidData("имена листов должны быть уникальны");
+        }
+
+        // Validate every seed grid/range before Workbooks.Add so invalid input never
+        // leaves a new unsaved workbook open.
+        var grids = new (object?[,]? Values, CellRef Start)[seeds.Count];
+        for (var i = 0; i < seeds.Count; i++)
+        {
+            if (seeds[i].Data is not { Length: > 0 })
+            {
+                continue;
+            }
+            var grid = JsonCell.ToGrid(seeds[i].Data!);
+            var start = CellRef.Parse(seeds[i].StartCell);
+            ExcelRangeLimits.CheckDense(grid.GetLength(0), grid.GetLength(1));
+            RangeRef.FromDimensions(start, grid.GetLength(0), grid.GetLength(1));
+            grids[i] = (grid, start);
+        }
+
+        return com.InvokeAsync(() =>
+        {
+            var app = apps.GetOrCreateApplication();
+            var workbooks = app.Workbooks;
+            ExcelWorkbook? wb = null;
+            try
+            {
+                wb = workbooks.Add(XlWBATemplate.xlWBATWorksheet);
+                try
+                {
+                    var worksheets = wb.Worksheets;
+                    try
+                    {
+                        var current = (ExcelWorksheet)worksheets[1];
+                        try
+                        {
+                            current.Name = seeds[0].Name;
+                            for (var k = 1; k < seeds.Count; k++)
+                            {
+                                // Rename immediately after Add so default names never collide with seeds.
+                                var added = (ExcelWorksheet)worksheets.Add(After: current);
+                                ComRelease.Release(current);
+                                current = added;
+                                current.Name = seeds[k].Name;
+                            }
+                        }
+                        finally
+                        {
+                            ComRelease.Release(current);
+                        }
+                    }
+                    finally
+                    {
+                        ComRelease.Release(worksheets);
+                    }
+
+                    for (var i = 0; i < seeds.Count; i++)
+                    {
+                        if (grids[i].Values is not { } grid)
+                        {
+                            continue;
+                        }
+                        var start = grids[i].Start;
+                        var ws = GetWorksheet(wb, seeds[i].Name);
+                        Microsoft.Office.Interop.Excel.Range? anchor = null;
+                        Microsoft.Office.Interop.Excel.Range? target = null;
+                        try
+                        {
+                            anchor = ws.Range[start.Address];
+                            target = anchor.Resize[grid.GetLength(0), grid.GetLength(1)];
+                            target.Value2 = grid;
+                        }
+                        finally
+                        {
+                            ComRelease.Release(target, anchor, ws);
+                        }
+                    }
+
+                    if (full is not null)
+                    {
+                        SaveAsNewFile(wb, full);
+                    }
+
+                    return DescribeWorkbook(wb);
+                }
+                catch
+                {
+                    // A workbook created by this call must not stay open when a later
+                    // initialization step fails.
+                    try
+                    {
+                        wb.Close(SaveChanges: false);
+                    }
+                    catch (System.Runtime.InteropServices.COMException)
+                    {
+                    }
+                    throw;
+                }
+            }
+            finally
+            {
+                ComRelease.Release(wb, workbooks);
+            }
+        }, cancellationToken);
+    }
+
     public Task<RangeData> ReadRangeAsync(string workbook, string sheet, string? range = null, CancellationToken cancellationToken = default) =>
         com.InvokeAsync(() =>
         {
@@ -84,6 +212,9 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
                 var columns = rng.Columns.Count;
                 var values = ToGrid(rng.Value2, rows, columns);
                 var formulas = ToGrid(rng.Formula, rows, columns);
+                // Literal text can start with '='; HasFormula is true/false for a uniform
+                // range and DBNull for a mixed one, where each '=' candidate is checked.
+                var hasFormula = rng.HasFormula;
                 var address = (string)rng.Address[false, false];
 
                 var data = new CellData[rows][];
@@ -92,8 +223,30 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
                     data[r] = new CellData[columns];
                     for (var c = 0; c < columns; c++)
                     {
-                        var formula = formulas[r, c] as string;
-                        data[r][c] = new CellData(values[r, c], formula is not null && formula.StartsWith('=') ? formula : null);
+                        string? formula = null;
+                        if (formulas[r, c] is string f && f.StartsWith('='))
+                        {
+                            if (hasFormula is true)
+                            {
+                                formula = f;
+                            }
+                            else if (hasFormula is DBNull)
+                            {
+                                var cell = (Microsoft.Office.Interop.Excel.Range)rng.Cells[r + 1, c + 1];
+                                try
+                                {
+                                    if (cell.HasFormula is true)
+                                    {
+                                        formula = f;
+                                    }
+                                }
+                                finally
+                                {
+                                    ComRelease.Release(cell);
+                                }
+                            }
+                        }
+                        data[r][c] = new CellData(values[r, c], formula);
                     }
                 }
 
@@ -109,6 +262,7 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
     {
         var grid = JsonCell.ToGrid(values);
         var start = CellRef.Parse(startCell);
+        ExcelRangeLimits.CheckDense(grid.GetLength(0), grid.GetLength(1));
         var bounds = RangeRef.FromDimensions(start, grid.GetLength(0), grid.GetLength(1));
 
         return com.InvokeAsync(() =>
@@ -142,12 +296,29 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
         }, cancellationToken);
     }
 
-    public Task SaveAsync(string workbook, CancellationToken cancellationToken = default) =>
-        com.InvokeAsync(() =>
+    public Task SaveAsync(string workbook, string? path = null, CancellationToken cancellationToken = default)
+    {
+        string? full = null;
+        if (path is not null)
+        {
+            full = paths.ValidateFilePath(path);
+            if (File.Exists(full))
+            {
+                throw OfficeMcpException.FileAlreadyExists(full);
+            }
+        }
+
+        return com.InvokeAsync(() =>
         {
             var wb = AcquireWorkbook(workbook);
             try
             {
+                if (full is not null)
+                {
+                    SaveAsNewFile(wb, full);
+                    return;
+                }
+
                 if (string.IsNullOrEmpty(wb.Path))
                 {
                     throw OfficeMcpException.WorkbookNeverSaved(wb.Name);
@@ -160,19 +331,58 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
                 ComRelease.Release(wb);
             }
         }, cancellationToken);
+    }
+
+    /// <summary>
+    /// SaveAs to a destination that must not exist. The name is reserved atomically
+    /// (FileMode.CreateNew) on the STA right before saving, so a file that appeared after
+    /// the pre-queue File.Exists check is never overwritten — SaveAs replaces only the
+    /// empty placeholder created here. On success the workbook stays bound to the new path.
+    /// </summary>
+    private void SaveAsNewFile(ExcelWorkbook wb, string full)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        try
+        {
+            using (new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        }
+        catch (IOException) when (File.Exists(full))
+        {
+            throw OfficeMcpException.FileAlreadyExists(full);
+        }
+        try
+        {
+            WithAlertsSuppressed(() => wb.SaveAs(full, XlFileFormat.xlOpenXMLWorkbook));
+        }
+        catch
+        {
+            // Do not leave the empty placeholder behind when the save itself failed.
+            try
+            {
+                if (new FileInfo(full).Length == 0)
+                {
+                    File.Delete(full);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            throw;
+        }
+    }
 
     public Task CloseWorkbookAsync(string workbook, bool saveChanges = false, CancellationToken cancellationToken = default) =>
         com.InvokeAsync(() =>
         {
             var wb = AcquireWorkbook(workbook);
-            try
-            {
-                wb.Close(SaveChanges: saveChanges);
-            }
-            finally
-            {
-                ComRelease.Release(wb);
-            }
+            OfficeClose.CloseAndCleanup(
+                () => wb.Close(SaveChanges: saveChanges),
+                () =>
+                {
+                    ComRelease.Release(wb);
+                    apps.QuitIfIdle();
+                },
+                apps.WarnCleanup);
         }, cancellationToken);
 
     private ExcelWorkbook AcquireWorkbook(string nameOrPath)

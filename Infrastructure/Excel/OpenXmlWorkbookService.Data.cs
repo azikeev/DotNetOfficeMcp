@@ -78,68 +78,80 @@ public sealed partial class OpenXmlWorkbookService
         var inFormulas = ParseLookIn(lookIn);
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
-        using var doc = OpenWrite(full);
-        var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
-
-        var cells = new List<string>();
-        var count = 0;
-        var truncated = false;
-        var anyFormula = false;
-        foreach (var (name, part) in EnumerateSheets(doc, sheet))
+        return AtomicFile.Edit(full, tmp =>
         {
-            var sheetData = part.Worksheet!.GetFirstChild<SheetData>();
-            if (sheetData is null)
-            {
-                continue;
-            }
+            using var doc = OpenWrite(tmp);
+            var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
 
-            foreach (var cell in sheetData.Elements<Row>().SelectMany(r => r.Elements<Cell>()).ToList())
+            var cells = new List<string>();
+            var count = 0;
+            var truncated = false;
+            var changes = new WorkbookChanges();
+            foreach (var (name, part) in EnumerateSheets(doc, sheet))
             {
-                if (cell.CellReference is null)
+                var sheetData = part.Worksheet!.GetFirstChild<SheetData>();
+                if (sheetData is null)
                 {
                     continue;
                 }
 
-                var value = ReadValue(cell, sharedStrings);
-                var formula = cell.CellFormula is null ? null : "=" + cell.CellFormula.Text;
-                var text = SearchText(value, formula, inFormulas);
-                if (text is null || !Matches(text, find, matchEntireCell, comparison))
+                foreach (var cell in sheetData.Elements<Row>().SelectMany(r => r.Elements<Cell>()).ToList())
                 {
-                    continue;
+                    if (cell.CellReference is null)
+                    {
+                        continue;
+                    }
+
+                    var value = ReadValue(cell, sharedStrings);
+                    var formula = cell.CellFormula is null ? null : "=" + cell.CellFormula.Text;
+                    var text = SearchText(value, formula, inFormulas);
+                    if (text is null || !Matches(text, find, matchEntireCell, comparison))
+                    {
+                        continue;
+                    }
+
+                    var newText = matchEntireCell ? replacement : text.Replace(find, replacement, comparison);
+                    object? content;
+                    if (!matchEntireCell && cell.CellFormula is null && value is string)
+                    {
+                        // A partial edit of a text constant stays literal text: leading zeros and
+                        // boolean-looking results must not be reinterpreted as a number or boolean.
+                        content = new LiteralText(newText);
+                    }
+                    else
+                    {
+                        content = ToCellContent(newText);
+                        if (!matchEntireCell && cell.CellFormula is null && content is string literal && literal.StartsWith('='))
+                        {
+                            content = new LiteralText(literal);
+                        }
+                    }
+                    var style = cell.StyleIndex?.Value;
+                    var replacementCell = BuildCell(cell.CellReference.Value!, content);
+                    if (style is { } styleValue)
+                    {
+                        replacementCell.StyleIndex = styleValue;
+                    }
+
+                    cell.Parent!.ReplaceChild(replacementCell, cell);
+                    count++;
+                    changes.AddCell(name, cell.CellReference.Value!);
+                    if (cells.Count < MaxFindResults)
+                    {
+                        cells.Add($"{name}!{cell.CellReference.Value}");
+                    }
+                    else
+                    {
+                        truncated = true;
+                    }
                 }
 
-                var newText = matchEntireCell ? replacement : text.Replace(find, replacement, comparison);
-                var content = ToCellContent(newText);
-                anyFormula |= content is string s && s.StartsWith('=');
-                var style = cell.StyleIndex?.Value;
-                var replacementCell = BuildCell(cell.CellReference.Value!, content);
-                if (style is { } styleValue)
-                {
-                    replacementCell.StyleIndex = styleValue;
-                }
-
-                cell.Parent!.ReplaceChild(replacementCell, cell);
-                count++;
-                if (cells.Count < MaxFindResults)
-                {
-                    cells.Add($"{name}!{cell.CellReference.Value}");
-                }
-                else
-                {
-                    truncated = true;
-                }
+                part.Worksheet.Save();
             }
 
-            part.Worksheet.Save();
-        }
-
-        if (anyFormula)
-        {
-            MarkFullRecalcOnLoad(doc.WorkbookPart!);
-            doc.WorkbookPart!.Workbook!.Save();
-        }
-
-        return new ReplaceResult(count, cells.ToArray(), truncated);
+            FinishChanges(doc, changes);
+            return new ReplaceResult(count, cells.ToArray(), truncated);
+        });
     }
 
     public string CopyRange(string path, string sheet, string source, string destination, string? destSheet = null) =>
@@ -154,34 +166,49 @@ public sealed partial class OpenXmlWorkbookService
         var clearMode = ParseClearMode(mode);
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
-        using var doc = OpenWrite(full);
-        var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var sheetData = part.Worksheet!.GetFirstChild<SheetData>();
-        if (sheetData is not null)
+        return AtomicFile.Edit(full, tmp =>
         {
-            foreach (var cell in CellsInBounds(sheetData, bounds).ToList())
+            using var doc = OpenWrite(tmp);
+            var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var changes = new WorkbookChanges();
+            if (clearMode != "formats")
             {
-                switch (clearMode)
+                EnsureArrayEditAllowed(part, bounds);
+            }
+
+            var sheetData = part.Worksheet!.GetFirstChild<SheetData>();
+            if (sheetData is not null)
+            {
+                foreach (var cell in CellsInBounds(sheetData, bounds).ToList())
                 {
-                    case "all":
-                        cell.Remove();
-                        break;
-                    case "formats":
-                        cell.StyleIndex = null;
-                        break;
-                    default: // contents
-                        cell.CellFormula = null;
-                        cell.CellValue = null;
-                        cell.InlineString = null;
-                        cell.DataType = null;
-                        break;
+                    switch (clearMode)
+                    {
+                        case "all":
+                            cell.Remove();
+                            break;
+                        case "formats":
+                            cell.StyleIndex = null;
+                            break;
+                        default: // contents
+                            cell.CellFormula = null;
+                            cell.CellValue = null;
+                            cell.InlineString = null;
+                            cell.DataType = null;
+                            break;
+                    }
+                }
+
+                part.Worksheet.Save();
+
+                if (clearMode != "formats")
+                {
+                    changes.AddRange(sheet, bounds);
                 }
             }
 
-            part.Worksheet.Save();
-        }
-
-        return bounds.Address;
+            FinishChanges(doc, changes);
+            return bounds.Address;
+        });
     }
 
     private string CopyCore(string path, string sheet, string source, string destination, string? destSheet, string paste, bool transpose)
@@ -191,85 +218,178 @@ public sealed partial class OpenXmlWorkbookService
         var destStart = RangeRef.Parse(destination).Start;
         var rows = transpose ? sourceBounds.ColumnCount : sourceBounds.RowCount;
         var columns = transpose ? sourceBounds.RowCount : sourceBounds.ColumnCount;
+        ExcelRangeLimits.CheckDense(rows, columns);
         var destBounds = RangeRef.FromDimensions(destStart, rows, columns);
 
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
-        using var doc = OpenWrite(full);
-        var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
-        var sourcePart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var destPart = destSheet is null ? sourcePart : GetWorksheetPart(doc, destSheet, Path.GetFileName(full));
-        var sourceData = sourcePart.Worksheet!.GetFirstChild<SheetData>() ?? new SheetData();
-        var destData = destPart.Worksheet!.GetFirstChild<SheetData>()
-            ?? destPart.Worksheet.AppendChild(new SheetData());
-
-        var sourceCells = CellsInBounds(sourceData, sourceBounds)
-            .ToDictionary(c => CellRef.Parse(c.CellReference!.Value!), c => c);
-
-        var anyFormula = false;
-        for (var r = 0; r < sourceBounds.RowCount; r++)
+        return AtomicFile.Edit(full, tmp =>
         {
-            for (var c = 0; c < sourceBounds.ColumnCount; c++)
+            using var doc = OpenWrite(tmp);
+            var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
+            var sourcePart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var destPart = destSheet is null ? sourcePart : GetWorksheetPart(doc, destSheet, Path.GetFileName(full));
+            if (pasteMode != "formats")
             {
-                var sourceRef = new CellRef(sourceBounds.Start.Row + r, sourceBounds.Start.Column + c);
-                var destRef = new CellRef(destStart.Row + (transpose ? c : r), destStart.Column + (transpose ? r : c));
-                sourceCells.TryGetValue(sourceRef, out var src);
+                EnsureArrayEditAllowed(destPart, destBounds);
+            }
 
-                var srcValue = src is null ? null : ReadValue(src, sharedStrings);
-                var srcFormula = src?.CellFormula is null ? null : "=" + src.CellFormula.Text;
-                var srcStyle = src?.StyleIndex?.Value;
+            var sourceData = sourcePart.Worksheet!.GetFirstChild<SheetData>() ?? new SheetData();
+            var destData = destPart.Worksheet!.GetFirstChild<SheetData>()
+                ?? destPart.Worksheet.AppendChild(new SheetData());
 
-                var destCell = FindCell(destData, destRef);
-                var destValue = destCell is null ? null : ReadValue(destCell, sharedStrings);
-                var destFormula = destCell?.CellFormula is null ? null : "=" + destCell.CellFormula.Text;
-                var destStyle = destCell?.StyleIndex?.Value;
+            var sourceCells = CellsInBounds(sourceData, sourceBounds)
+                .ToDictionary(c => CellRef.Parse(c.CellReference!.Value!), c => c);
+            // Snapshot styles up front: with overlapping ranges a formats paste mutates
+            // destination cells that are also sources for later positions.
+            var sourceStyles = sourceCells.ToDictionary(pair => pair.Key, pair => pair.Value.StyleIndex?.Value);
 
-                object? content;
-                uint? style;
-                switch (pasteMode)
+            // R17-03: a values copy of a legacy array output is refused when the master cache or the
+            // selected cell cache is missing. Snapshot the affected source addresses before the copy
+            // mutates anything (overlapping source/destination must read the original snapshot).
+            var staleArraySources = new HashSet<CellRef>();
+            if (pasteMode == "values")
+            {
+                foreach (var (arrayRange, master) in ArrayMasters(sourcePart))
                 {
-                    case "formats":
-                        content = destFormula is not null ? destFormula : destValue;
-                        style = srcStyle;
-                        break;
-                    case "values":
-                        content = srcValue;
-                        style = destStyle;
-                        break;
-                    case "formulas":
-                        content = srcFormula is not null ? srcFormula : srcValue;
-                        style = destStyle;
-                        break;
-                    default: // all
-                        content = srcFormula is not null ? srcFormula : srcValue;
-                        style = srcStyle;
-                        break;
+                    var masterStale = master.CellValue is null;
+                    for (var rr = arrayRange.Start.Row; rr <= arrayRange.End.Row; rr++)
+                    {
+                        for (var cc = arrayRange.Start.Column; cc <= arrayRange.End.Column; cc++)
+                        {
+                            var arrayAddr = new CellRef(rr, cc);
+                            sourceCells.TryGetValue(arrayAddr, out var output);
+                            if (masterStale || output?.CellValue is null)
+                            {
+                                staleArraySources.Add(arrayAddr);
+                            }
+                        }
+                    }
                 }
+            }
 
-                anyFormula |= content is string s && s.StartsWith('=');
-                var newCell = BuildCell(destRef.Address, content);
-                if (style is { } styleValue)
+            var dataWritten = false;
+            for (var r = 0; r < sourceBounds.RowCount; r++)
+            {
+                for (var c = 0; c < sourceBounds.ColumnCount; c++)
                 {
-                    newCell.StyleIndex = styleValue;
-                }
+                    var sourceRef = new CellRef(sourceBounds.Start.Row + r, sourceBounds.Start.Column + c);
+                    var destRef = new CellRef(destStart.Row + (transpose ? c : r), destStart.Column + (transpose ? r : c));
+                    sourceCells.TryGetValue(sourceRef, out var src);
+                    var srcStyle = sourceStyles.GetValueOrDefault(sourceRef);
+                    var destCell = FindCell(destData, destRef);
 
-                UpsertCell(destData, destRef, newCell);
+                    if (pasteMode == "formats")
+                    {
+                        // Formats-only paste changes the style without rebuilding the content.
+                        if (destCell is not null)
+                        {
+                            destCell.StyleIndex = srcStyle;
+                        }
+                        else
+                        {
+                            UpsertCell(destData, destRef, new Cell { CellReference = destRef.Address, StyleIndex = srcStyle });
+                        }
+
+                        continue;
+                    }
+
+                    if (pasteMode == "values" && staleArraySources.Contains(sourceRef))
+                    {
+                        throw OfficeMcpException.InvalidData(
+                            $"ячейка {sourceRef.Address}: результат массива без сохранённого кеша — вставка values невозможна; пересчитайте книгу");
+                    }
+
+                    if (pasteMode == "values" && src?.CellFormula is not null && src.CellValue is null)
+                    {
+                        throw OfficeMcpException.InvalidData(
+                            $"ячейка {sourceRef.Address}: формула без сохранённого результата — вставка values невозможна; пересчитайте книгу или вставьте формулу");
+                    }
+
+                    if (pasteMode is "all" or "formulas" && src?.CellFormula is { } formula && string.IsNullOrEmpty(formula.Text))
+                    {
+                        throw OfficeMcpException.InvalidData(
+                            $"ячейка {sourceRef.Address}: формула без собственного текста (участник общей формулы) — файловое копирование не может её разрешить; используйте live-копирование или скопируйте ведущую ячейку группы");
+                    }
+
+                    var srcValue = src is null ? null : ReadValue(src, sharedStrings);
+                    var srcFormula = src?.CellFormula is null ? null : "=" + src.CellFormula.Text;
+                    object? literalValue = srcValue;
+                    if (srcValue is string text)
+                    {
+                        literalValue = src!.DataType?.Value == CellValues.Error ? new CellErrorText(text) : new LiteralText(text);
+                    }
+
+                    var content = pasteMode == "values" ? literalValue : srcFormula ?? literalValue;
+                    var style = pasteMode == "all" ? srcStyle : destCell?.StyleIndex?.Value;
+
+                    var newCell = BuildCell(destRef.Address, content);
+                    if (style is { } styleValue)
+                    {
+                        newCell.StyleIndex = styleValue;
+                    }
+
+                    UpsertCell(destData, destRef, newCell);
+                    dataWritten = true;
+                }
+            }
+
+            var changes = new WorkbookChanges();
+            if (dataWritten)
+            {
+                changes.AddRange(destSheet ?? sheet, destBounds);
+            }
+
+            destPart.Worksheet.Save();
+            if (!ReferenceEquals(destPart, sourcePart))
+            {
+                sourcePart.Worksheet.Save();
+            }
+
+            FinishChanges(doc, changes);
+            return destBounds.Address;
+        });
+    }
+
+    /// <summary>CODE_REVIEW_11 R11-01: a shared-formula follower (si without its own text)
+    /// needs a master cell defining the group. Reject an edit that orphaned a follower so the
+    /// file is never saved corrupted; AtomicFile.Edit discards the temp copy on throw.</summary>
+    private static void EnsureSharedFormulasIntact(SpreadsheetDocument doc)
+    {
+        foreach (var part in doc.WorkbookPart!.WorksheetParts)
+        {
+            var sheetData = part.Worksheet!.GetFirstChild<SheetData>();
+            if (sheetData is null)
+            {
+                continue;
+            }
+
+            var masters = new HashSet<uint>();
+            var followers = new List<(string Address, uint Index)>();
+            foreach (var cell in sheetData.Elements<Row>().SelectMany(r => r.Elements<Cell>()))
+            {
+                if (cell.CellFormula is { } formula && formula.SharedIndex is { } index)
+                {
+                    if (string.IsNullOrEmpty(formula.Text))
+                    {
+                        followers.Add((cell.CellReference?.Value ?? "?", index.Value));
+                    }
+                    else
+                    {
+                        masters.Add(index.Value);
+                    }
+                }
+            }
+
+            foreach (var (address, index) in followers)
+            {
+                if (!masters.Contains(index))
+                {
+                    throw OfficeMcpException.InvalidData(
+                        $"ячейка {address}: общая формула лишилась ведущей ячейки группы — файловая правка оставит файл повреждённым; отредактируйте группу целиком или используйте live-режим");
+                }
             }
         }
-
-        if (anyFormula)
-        {
-            MarkFullRecalcOnLoad(doc.WorkbookPart!);
-            doc.WorkbookPart!.Workbook!.Save();
-        }
-
-        destPart.Worksheet.Save();
-        if (!ReferenceEquals(destPart, sourcePart))
-        {
-            sourcePart.Worksheet.Save();
-        }
-
-        return destBounds.Address;
     }
 
     private static IEnumerable<(string Name, WorksheetPart Part)> EnumerateSheets(SpreadsheetDocument doc, string? sheet)
@@ -280,8 +400,7 @@ public sealed partial class OpenXmlWorkbookService
             return [(sheet, GetWorksheetPart(doc, sheet, ""))];
         }
 
-        return workbookPart.Workbook!.Descendants<Sheet>()
-            .Select(s => (s.Name!.Value!, (WorksheetPart)workbookPart.GetPartById(s.Id!)));
+        return GridSheets(workbookPart).Select(x => (x.Sheet.Name!.Value!, x.Part));
     }
 
     private static IEnumerable<Cell> CellsInBounds(SheetData sheetData, RangeRef bounds) =>

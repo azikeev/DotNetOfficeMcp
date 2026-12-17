@@ -2,6 +2,7 @@ using OfficeDotNetMCP.Infrastructure.Com;
 using OfficeDotNetMCP.Infrastructure.Io;
 using OfficeDotNetMCP.Infrastructure.Office;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
 using WordDocument = Microsoft.Office.Interop.Word.Document;
@@ -41,7 +42,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                     var rng = paras[startIndex - 1 + k].Range;
                     try
                     {
-                        slice[k] = new ParagraphInfo(startIndex + k, ReadStyle(doc, rng), NormalizeText(rng.Text));
+                        slice[k] = new ParagraphInfo(startIndex + k, ReadStyle(doc, rng), VisibleText(doc, rng));
                     }
                     finally
                     {
@@ -76,7 +77,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                         var level = WordStyles.HeadingLevel(style);
                         if (level > 0)
                         {
-                            headings.Add(new HeadingInfo(i + 1, level, NormalizeText(rng.Text)));
+                            headings.Add(new HeadingInfo(i + 1, level, VisibleText(doc, rng)));
                         }
                     }
                     finally
@@ -121,7 +122,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                     var paras = GetTopLevelParagraphs(doc);
                     try
                     {
-                        var text = (texts[k] ?? "").Replace("\n", "\v");
+                        var text = ToWordBreaks(texts[k] ?? "");
                         if (pos == "before")
                         {
                             var anchor = paras[index!.Value + k - 1];
@@ -248,6 +249,16 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         CancellationToken cancellationToken = default)
     {
         WordValidation.ValidateReplace(find, replace, maxReplacements);
+        // Literal search like File mode: Word Find interprets '^' codes (^t tab, ^p
+        // paragraph mark), so escape the caret and encode a real tab explicitly.
+        var findText = find.Replace("^", "^^").Replace("\t", "^t");
+        if (findText.Length > 255)
+        {
+            // Word Find rejects longer strings with a COMException mid-edit; fail clearly
+            // before any change (escaping can grow the string beyond the limit).
+            throw OfficeMcpException.InvalidData(
+                $"строка поиска слишком длинная для Word Find: {findText.Length} символов после экранирования (максимум 255); используйте word_file_replace_text");
+        }
         return com.InvokeAsync(() =>
         {
             var doc = AcquireDocument(document);
@@ -261,6 +272,9 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                     // collected once stays valid while replacements shift offsets.
                     var baseline = paras[i].Range;
                     var rng = paras[i].Range;
+                    // Positions are reported against the ORIGINAL paragraph text like File
+                    // mode: undo the length changes of earlier replacements in this paragraph.
+                    var shift = 0;
                     try
                     {
                         while (matches.Count < maxReplacements)
@@ -270,10 +284,15 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                             try
                             {
                                 finder.ClearFormatting();
+                                // Search modes are set explicitly so previous Find settings
+                                // never change literal matching.
                                 found = finder.Execute(
-                                    FindText: find,
+                                    FindText: findText,
                                     MatchCase: matchCase,
                                     MatchWholeWord: wholeWord,
+                                    MatchWildcards: false,
+                                    MatchSoundsLike: false,
+                                    MatchAllWordForms: false,
                                     Forward: true,
                                     Wrap: WdFindWrap.wdFindStop);
                             }
@@ -287,10 +306,15 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                                 break;
                             }
 
-                            matches.Add(new ReplaceMatch(i + 1, rng.Start - baseline.Start));
+                            var matchedLength = rng.End - rng.Start;
+                            var matchStart = rng.Start;
+                            matches.Add(new ReplaceMatch(i + 1, matchStart - baseline.Start - shift));
+                            var swallowed = SwallowedBookmarks(doc, matchStart, rng.End);
                             // Literal replacement: Find+Replace would morph the replacement's
                             // case to the found text ("Кот" -> "Пёс"); assigning Text does not.
                             rng.Text = replace;
+                            RestoreBookmarks(doc, swallowed, matchStart, matchedLength, replace.Length);
+                            shift += replace.Length - matchedLength;
                             if (matches.Count >= maxReplacements)
                             {
                                 break;
@@ -319,6 +343,77 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                 ComRelease.Release(doc);
             }
         }, cancellationToken);
+    }
+
+    private sealed record SwallowedBookmark(string Name, int StartOffset, int EndOffset);
+
+    /// <summary>R19-05: Word deletes every bookmark lying inside a range whose Text is reassigned
+    /// (partially overlapping ones it adjusts itself), so capture them before the edit.</summary>
+    private static List<SwallowedBookmark> SwallowedBookmarks(WordDocument doc, int start, int end)
+    {
+        var swallowed = new List<SwallowedBookmark>();
+        var bookmarks = doc.Bookmarks;
+        try
+        {
+            for (var i = 1; i <= bookmarks.Count; i++)
+            {
+                var bookmark = bookmarks[i];
+                WordRange? brng = null;
+                try
+                {
+                    brng = bookmark.Range;
+                    if (brng.Start >= start && brng.End <= end)
+                    {
+                        swallowed.Add(new SwallowedBookmark(bookmark.Name, brng.Start - start, brng.End - start));
+                    }
+                }
+                finally
+                {
+                    ComRelease.Release(brng, bookmark);
+                }
+            }
+        }
+        finally
+        {
+            ComRelease.Release(bookmarks);
+        }
+
+        return swallowed;
+    }
+
+    /// <summary>Re-creates the swallowed bookmarks on the replacement text. An endpoint at the end of
+    /// the matched text follows the end of the replacement; an inner endpoint stays at its offset.</summary>
+    private static void RestoreBookmarks(WordDocument doc, List<SwallowedBookmark> swallowed, int start, int matchedLength, int newLength)
+    {
+        if (swallowed.Count == 0)
+        {
+            return;
+        }
+
+        int Map(int offset) => offset >= matchedLength ? newLength : Math.Min(offset, newLength);
+
+        var bookmarks = doc.Bookmarks;
+        try
+        {
+            foreach (var bookmark in swallowed)
+            {
+                var range = doc.Range(start + Map(bookmark.StartOffset), start + Map(bookmark.EndOffset));
+                try
+                {
+                    object rangeArg = range;
+                    var added = bookmarks.Add(bookmark.Name, ref rangeArg);
+                    ComRelease.Release(added);
+                }
+                finally
+                {
+                    ComRelease.Release(range);
+                }
+            }
+        }
+        finally
+        {
+            ComRelease.Release(bookmarks);
+        }
     }
 
     private WordDocument AcquireDocument(string nameOrPath)
@@ -422,12 +517,118 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         }, cancellationToken);
     }
 
-    public Task SaveAsync(string document, CancellationToken cancellationToken = default) =>
-        com.InvokeAsync(() =>
+    public Task<WordDocumentInfo> CreateDocumentAsync(string? path = null, IReadOnlyList<ParagraphSeed>? paragraphs = null,
+        CancellationToken cancellationToken = default)
+    {
+        string? full = null;
+        if (path is not null)
+        {
+            full = paths.ValidateFilePath(path);
+            if (File.Exists(full))
+            {
+                throw OfficeMcpException.WordFileAlreadyExists(full);
+            }
+        }
+
+        var seeds = paragraphs is null or { Count: 0 } ? [new ParagraphSeed("")] : paragraphs;
+        var entries = seeds.Select(s => WordStyles.Resolve(s.Style)).ToArray();
+
+        return com.InvokeAsync(() =>
+        {
+            var app = apps.GetOrCreateApplication();
+            var documents = app.Documents;
+            WordDocument? doc = null;
+            try
+            {
+                doc = documents.Add();
+                var text = string.Join("\r", seeds.Select(s => ToWordBreaks(s.Text ?? "")));
+                if (text.Length > 0)
+                {
+                    var rng = doc.Content;
+                    try
+                    {
+                        // Insert before the final paragraph mark: the seeds become exactly
+                        // N paragraphs (the original mark terminates the last one).
+                        rng.Start = rng.End - 1;
+                        rng.End = rng.Start;
+                        rng.InsertBefore(text);
+                    }
+                    finally
+                    {
+                        ComRelease.Release(rng);
+                    }
+                }
+
+                var paras = GetTopLevelParagraphs(doc);
+                try
+                {
+                    for (var k = 0; k < seeds.Count; k++)
+                    {
+                        var rng = paras[k].Range;
+                        try
+                        {
+                            object styleValue = entries[k].Builtin;
+                            rng.set_Style(ref styleValue);
+                        }
+                        finally
+                        {
+                            ComRelease.Release(rng);
+                        }
+                    }
+                }
+                finally
+                {
+                    ReleaseAll(paras);
+                }
+
+                if (full is not null)
+                {
+                    SaveAsNewFile(doc, full);
+                }
+
+                return DescribeDocument(doc);
+            }
+            catch
+            {
+                // A failure after Add must not leave an orphaned document open: QuitIfIdle
+                // would never fire while it exists. Mirrors the Excel create-failure path.
+                if (doc is not null)
+                {
+                    try { doc.Close(WdSaveOptions.wdDoNotSaveChanges); }
+                    catch (COMException) { }
+                }
+                throw;
+            }
+            finally
+            {
+                ComRelease.Release(doc, documents);
+            }
+        }, cancellationToken);
+    }
+
+    public Task SaveAsync(string document, string? path = null, CancellationToken cancellationToken = default)
+    {
+        string? full = null;
+        if (path is not null)
+        {
+            full = paths.ValidateFilePath(path);
+            if (File.Exists(full))
+            {
+                throw OfficeMcpException.WordFileAlreadyExists(full);
+            }
+        }
+
+        return com.InvokeAsync(() =>
         {
             var doc = AcquireDocument(document);
             try
             {
+                if (full is not null)
+                {
+                    SaveAsNewFile(doc, full);
+                    return;
+                }
+
                 if (string.IsNullOrEmpty(doc.Path))
                 {
                     throw OfficeMcpException.DocumentNeverSaved(doc.Name);
@@ -440,19 +641,74 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                 ComRelease.Release(doc);
             }
         }, cancellationToken);
+    }
+
+    /// <summary>
+    /// SaveAs to a destination that must not exist. The name is reserved atomically
+    /// (FileMode.CreateNew) on the STA right before saving, so a file that appeared after
+    /// the pre-queue File.Exists check is never overwritten — SaveAs replaces only the
+    /// empty placeholder created here. On success the document stays bound to the new path.
+    /// </summary>
+    private void SaveAsNewFile(WordDocument doc, string full)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        try
+        {
+            using (new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        }
+        catch (IOException) when (File.Exists(full))
+        {
+            throw OfficeMcpException.WordFileAlreadyExists(full);
+        }
+        try
+        {
+            WithAlertsSuppressed(() => doc.SaveAs2(full, WdSaveFormat.wdFormatXMLDocument));
+        }
+        catch
+        {
+            // Do not leave the empty placeholder behind when the save itself failed.
+            try
+            {
+                if (new FileInfo(full).Length == 0)
+                {
+                    File.Delete(full);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            throw;
+        }
+    }
+
+    /// <summary>Runs an action with Word confirmation dialogs suppressed, restoring the previous setting.</summary>
+    private void WithAlertsSuppressed(Action action)
+    {
+        var app = apps.TryGetRunningApplication() ?? throw OfficeMcpException.WordNotRunning();
+        var old = app.DisplayAlerts;
+        app.DisplayAlerts = WdAlertLevel.wdAlertsNone;
+        try
+        {
+            action();
+        }
+        finally
+        {
+            app.DisplayAlerts = old;
+        }
+    }
 
     public Task CloseDocumentAsync(string document, bool saveChanges = false, CancellationToken cancellationToken = default) =>
         com.InvokeAsync(() =>
         {
             var doc = AcquireDocument(document);
-            try
-            {
-                doc.Close(saveChanges ? WdSaveOptions.wdSaveChanges : WdSaveOptions.wdDoNotSaveChanges);
-            }
-            finally
-            {
-                ComRelease.Release(doc);
-            }
+            OfficeClose.CloseAndCleanup(
+                () => doc.Close(saveChanges ? WdSaveOptions.wdSaveChanges : WdSaveOptions.wdDoNotSaveChanges),
+                () =>
+                {
+                    ComRelease.Release(doc);
+                    apps.QuitIfIdle();
+                },
+                apps.WarnCleanup);
         }, cancellationToken);
 
     public Task<ExportPdfResult> ExportPdfAsync(string document, string path, CancellationToken cancellationToken = default)
@@ -468,8 +724,9 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
             var doc = AcquireDocument(document);
             try
             {
-                doc.ExportAsFixedFormat(full, WdExportFormat.wdExportFormatPDF);
+                // Count pages before publishing so the result is known even if the move conflicts.
                 var pages = doc.ComputeStatistics(WdStatistic.wdStatisticPages);
+                AtomicFile.CreateExport(full, tmp => doc.ExportAsFixedFormat(tmp, WdExportFormat.wdExportFormatPDF), word: true);
                 return new ExportPdfResult(full, pages);
             }
             finally
@@ -876,7 +1133,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                     {
                         // Word counts comment reference marks as Range positions but excludes them from
                         // Range.Text, so the true text length comes from the text, not End - Start - 1.
-                        var textLength = NormalizeText(prng.Text).Length;
+                        var textLength = VisibleText(doc, prng).Length;
                         var start = charStart ?? 0;
                         var end = charEnd ?? textLength;
                         WordValidation.ValidateCommentRange(start, end, textLength);
@@ -892,9 +1149,8 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                         var prng2 = para.Range;
                         try
                         {
-                            var marks = CommentMarkPositions(doc, prng2.Start, prng2.End);
-                            var absStart = CleanToAbsolute(prng2.Start, start, marks, true);
-                            var absEnd = CleanToAbsolute(prng2.Start, end, marks, false);
+                            var marks = InvisiblePositions(doc, prng2.Start, prng2.End);
+                            var (absStart, absEnd) = ToWordSpan(prng2.Start, start, end, marks);
                             // An empty paragraph has only a paragraph mark; anchor the comment on it
                             // (a collapsed range creates no comment in Word).
                             if (textLength == 0)
@@ -979,7 +1235,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         var r = doc.Range(from, to);
         try
         {
-            return NormalizeText(r.Text).Length;
+            return VisibleText(doc, r).Length;
         }
         finally
         {
@@ -1024,6 +1280,118 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         return marks;
     }
 
+    /// <summary>R19-03: absolute positions occupied by shapes inside one paragraph. Word reports a
+    /// shape in Range.Text as one character, but which character depends on the Word version (a
+    /// picture comes back as '/' here, classically as '\u0001'), so shapes are located through the COM
+    /// collections rather than by looking for a marker in the text.</summary>
+    private static List<int> ShapePositions(WordDocument doc, int paraStart, int paraEnd)
+    {
+        var positions = new List<int>();
+        var inline = doc.InlineShapes;
+        try
+        {
+            for (var i = 1; i <= inline.Count; i++)
+            {
+                var shape = inline[i];
+                WordRange? range = null;
+                try
+                {
+                    range = shape.Range;
+                    if (range.StoryType == WdStoryType.wdMainTextStory
+                        && range.Start >= paraStart && range.Start < paraEnd)
+                    {
+                        positions.Add(range.Start);
+                    }
+                }
+                finally
+                {
+                    ComRelease.Release(range, shape);
+                }
+            }
+        }
+        finally
+        {
+            ComRelease.Release(inline);
+        }
+
+        var floating = doc.Shapes;
+        try
+        {
+            for (var i = 1; i <= floating.Count; i++)
+            {
+                var shape = floating[i];
+                WordRange? anchor = null;
+                try
+                {
+                    anchor = shape.Anchor;
+                    if (anchor.StoryType == WdStoryType.wdMainTextStory
+                        && anchor.Start >= paraStart && anchor.Start < paraEnd)
+                    {
+                        positions.Add(anchor.Start);
+                    }
+                }
+                finally
+                {
+                    ComRelease.Release(anchor, shape);
+                }
+            }
+        }
+        finally
+        {
+            ComRelease.Release(floating);
+        }
+
+        positions.Sort();
+        return positions;
+    }
+
+    /// <summary>R19-03: absolute positions a clean char offset must step over — comment reference
+    /// marks plus the characters Word reports for shapes.</summary>
+    private static List<int> InvisiblePositions(WordDocument doc, int paraStart, int paraEnd)
+    {
+        var positions = CommentMarkPositions(doc, paraStart, paraEnd);
+        positions.AddRange(ShapePositions(doc, paraStart, paraEnd));
+        positions.Sort();
+        return positions;
+    }
+
+    /// <summary>R19-03: text as file mode sees it — the characters Word reports for shapes are dropped
+    /// by position. Reference marks need no handling here: Word already omits them from Range.Text.</summary>
+    private static string VisibleText(WordDocument doc, WordRange rng)
+    {
+        string raw = rng.Text;
+        var shapes = ShapePositions(doc, rng.Start, rng.End);
+        if (shapes.Count == 0)
+        {
+            return NormalizeText(raw);
+        }
+
+        var drop = new HashSet<int>();
+        foreach (var pos in shapes)
+        {
+            var prefix = doc.Range(rng.Start, pos);
+            try
+            {
+                drop.Add(prefix.Text.Length);
+            }
+            finally
+            {
+                ComRelease.Release(prefix);
+            }
+        }
+
+        var kept = new StringBuilder(raw.Length);
+        for (var i = 0; i < raw.Length; i++)
+        {
+            if (!drop.Contains(i))
+            {
+                kept.Append(raw[i]);
+            }
+        }
+
+        return NormalizeText(kept.ToString());
+    }
+
     /// <summary>Maps a clean char offset to an absolute Word position, stepping over reference marks.
     /// For a range start, trailing marks at the position are skipped; for a range end they are kept.</summary>
     private static int CleanToAbsolute(int paraStart, int cleanOffset, List<int> marks, bool skipTrailingMarks)
@@ -1052,6 +1420,12 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         }
         return abs;
     }
+
+    /// <summary>R18-08: maps a clean char span to absolute Word positions, accounting for each
+    /// boundary's side (start skips trailing reference marks, end keeps them). Shared by
+    /// comments and character formatting so both anchor to the same visible characters.</summary>
+    private static (int Start, int End) ToWordSpan(int paraStart, int start, int end, List<int> marks) =>
+        (CleanToAbsolute(paraStart, start, marks, true), CleanToAbsolute(paraStart, end, marks, false));
 
     private static void RemoveLiveCommentsOnAnchor(WordDocument doc, int paraStart, int paraEnd, int start, int end)
     {
@@ -1144,13 +1518,20 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                 int start, end;
                 try
                 {
-                    var textLength = prng.End - prng.Start - 1; // exclude the paragraph mark
+                    var textLength = VisibleText(doc, prng).Length;
                     start = charStart ?? 0;
                     end = charEnd ?? textLength;
                     if (WordValidation.HasCharAttributes(spec))
                     {
                         WordValidation.ValidateCharRange(start, end, textLength);
-                        var rng = doc.Range(prng.Start + start, prng.Start + end);
+                        var marks = InvisiblePositions(doc, prng.Start, prng.End);
+                        var (absStart, absEnd) = ToWordSpan(prng.Start, start, end, marks);
+                        if (textLength == 0)
+                        {
+                            absStart = prng.Start;
+                            absEnd = prng.End;
+                        }
+                        var rng = doc.Range(absStart, absEnd);
                         try
                         {
                             var font = rng.Font;
@@ -1208,7 +1589,8 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                     {
                         para.Alignment = MapAlignment(WordValidation.NormalizeAlignment(spec.Alignment));
                     }
-                    if (spec.SpaceBefore is not null || spec.SpaceAfter is not null || spec.LineSpacing is not null)
+                    if (spec.SpaceBefore is not null || spec.SpaceAfter is not null || spec.LineSpacing is not null
+                        || spec.KeepWithNext is not null || spec.KeepTogether is not null)
                     {
                         var format = para.Format;
                         try
@@ -1220,6 +1602,8 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                                 format.LineSpacingRule = WdLineSpacing.wdLineSpaceMultiple;
                                 format.LineSpacing = (float)(12 * multiple);
                             }
+                            if (spec.KeepWithNext is { } keepNext) { format.KeepWithNext = keepNext ? -1 : 0; }
+                            if (spec.KeepTogether is { } keepTogether) { format.KeepTogether = keepTogether ? -1 : 0; }
                         }
                         finally
                         {
@@ -1792,7 +2176,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         {
             // Exclude the end-of-cell marker so the cell keeps its structure.
             rng.MoveEnd(WdUnits.wdCharacter, -1);
-            rng.Text = text.Replace("\n", "\v");
+            rng.Text = ToWordBreaks(text);
         }
         finally
         {
@@ -1880,7 +2264,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
     private sealed record DirectCharSegment(int Offset, int Length, bool? Bold, bool? Italic, bool? Underline, double? Size, string? Color, string? Font);
 
     private sealed record DirectFormatting(string? Alignment, double? SpaceBefore, double? SpaceAfter,
-        double? LinePoints, WdLineSpacing? LineRule, List<DirectCharSegment> Chars);
+        double? LinePoints, WdLineSpacing? LineRule, bool? KeepWithNext, bool? KeepTogether, List<DirectCharSegment> Chars);
 
     /// <summary>
     /// Reads direct (non-style) formatting of a paragraph from its Flat OPC XML. Runs inside
@@ -1893,14 +2277,17 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         var p = xml.Descendants(w + "body").FirstOrDefault()?.Element(w + "p");
         if (p is null)
         {
-            return new DirectFormatting(null, null, null, null, null, []);
+            return new DirectFormatting(null, null, null, null, null, null, null, []);
         }
 
         string? alignment = null;
         double? before = null, after = null, linePoints = null;
         WdLineSpacing? lineRule = null;
+        bool? keepWithNext = null, keepTogether = null;
         if (p.Element(w + "pPr") is { } pPr)
         {
+            keepWithNext = ReadOnOff(pPr.Element(w + "keepNext"), w);
+            keepTogether = ReadOnOff(pPr.Element(w + "keepLines"), w);
             alignment = pPr.Element(w + "jc")?.Attribute(w + "val")?.Value switch
             {
                 "left" => "left",
@@ -1962,7 +2349,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
             }
         }
         Walk(p);
-        return new DirectFormatting(alignment, before, after, linePoints, lineRule, chars);
+        return new DirectFormatting(alignment, before, after, linePoints, lineRule, keepWithNext, keepTogether, chars);
     }
 
     private static DirectCharSegment? ParseCharSegment(int offset, int length, XElement rPr, XNamespace w)
@@ -1992,7 +2379,8 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         {
             para.Alignment = MapAlignment(align);
         }
-        if (direct.SpaceBefore is not null || direct.SpaceAfter is not null || direct.LineRule is not null)
+        if (direct.SpaceBefore is not null || direct.SpaceAfter is not null || direct.LineRule is not null
+            || direct.KeepWithNext is not null || direct.KeepTogether is not null)
         {
             var format = para.Format;
             try
@@ -2004,6 +2392,8 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                     format.LineSpacingRule = rule;
                     format.LineSpacing = (float)direct.LinePoints!;
                 }
+                if (direct.KeepWithNext is { } keepNext) { format.KeepWithNext = keepNext ? -1 : 0; }
+                if (direct.KeepTogether is { } keepTogether) { format.KeepTogether = keepTogether ? -1 : 0; }
             }
             finally
             {
@@ -2061,24 +2451,33 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
             for (var i = 1; i <= paragraphs.Count; i++)
             {
                 var p = paragraphs[i];
-                var rng = p.Range;
-                bool inTable;
                 try
                 {
-                    inTable = (bool)rng.Information[WdInformation.wdWithInTable];
-                }
-                finally
-                {
-                    ComRelease.Release(rng);
-                }
+                    var rng = p.Range;
+                    bool inTable;
+                    try
+                    {
+                        inTable = (bool)rng.Information[WdInformation.wdWithInTable];
+                    }
+                    finally
+                    {
+                        ComRelease.Release(rng);
+                    }
 
-                if (inTable)
-                {
-                    ComRelease.Release(p);
+                    if (inTable)
+                    {
+                        ComRelease.Release(p);
+                    }
+                    else
+                    {
+                        result.Add(p);
+                    }
                 }
-                else
+                catch
                 {
-                    result.Add(p);
+                    // Release the current paragraph if it was acquired but not yet stored.
+                    ComRelease.Release(p);
+                    throw;
                 }
             }
         }
@@ -2169,6 +2568,13 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
 
     private static string NormalizeText(string text) =>
         text.TrimEnd('\r').Replace('\v', '\n');
+
+    /// <summary>
+    /// CRLF/CR/LF all become Word manual line breaks ('\v') so multi-line text stays
+    /// inside a single paragraph; a raw '\r' would insert an extra paragraph mark.
+    /// </summary>
+    private static string ToWordBreaks(string text) =>
+        text.Replace("\r\n", "\v").Replace("\r", "\v").Replace("\n", "\v");
 
     private static void ReleaseAll(List<WordParagraph> paras)
     {

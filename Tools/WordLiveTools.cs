@@ -58,9 +58,12 @@ public sealed class WordLiveTools(WordLiveService documents)
 
     [McpServerTool(Name = "word_live_replace_text", Idempotent = false)]
     [Description("Replace text within paragraphs of a document open in Word (Range.Find, no wrap). Returns the " +
-                 "replacement count and positions (paragraph index + character offset). matchCase/wholeWord " +
-                 "optional; maxReplacements caps the total. Replacement preserves character formatting. " +
-                 "find/replace must not contain line breaks.")]
+                 "replacement count and positions (paragraph index + character offset in the original paragraph " +
+                 "text, before any replacements). matchCase/wholeWord optional; maxReplacements caps the total. " +
+                 "Replacement preserves character formatting. " +
+                 "find is matched literally like word_file_replace_text: Word '^' codes (^t, ^p) are not " +
+                 "interpreted; use a real tab character to find tabs. find/replace must not contain line breaks; " +
+                 "find is limited to 255 characters after escaping '^' (use word_file_replace_text for longer).")]
     public Task<ReplaceResult> ReplaceText(
         [Description("Open document name or full path")] string document,
         [Description("Text to find (non-empty, no line breaks)")] string find,
@@ -76,7 +79,8 @@ public sealed class WordLiveTools(WordLiveService documents)
                  "Character attributes (bold/italic/underline/size/color/font) apply to charStart..charEnd " +
                  "(0-based, end exclusive; default: whole paragraph); color is hex RRGGBB, size in points. " +
                  "Paragraph attributes: alignment (left/center/right/justify), style (canonical name), " +
-                 "spaceBefore/spaceAfter (points), lineSpacing (multiple, e.g. 1.5), list (bullet/number/none). " +
+                 "spaceBefore/spaceAfter (points), lineSpacing (multiple, e.g. 1.5), list (bullet/number/none), " +
+                 "keepWithNext (keep on the same page as the next paragraph), keepTogether (no page break inside). " +
                  "The user sees changes immediately.")]
     public Task<FormatResult> SetFormat(
         [Description("Open document name or full path")] string document,
@@ -95,9 +99,11 @@ public sealed class WordLiveTools(WordLiveService documents)
         [Description("Space after paragraph in points")] double? spaceAfter = null,
         [Description("Line spacing multiple (0.5-10, e.g. 1.5)")] double? lineSpacing = null,
         [Description("bullet | number | none")] string? list = null,
+        [Description("Keep paragraph on the same page as the next paragraph")] bool? keepWithNext = null,
+        [Description("Keep all lines of the paragraph on one page")] bool? keepTogether = null,
         CancellationToken cancellationToken = default) =>
         documents.SetFormatAsync(document, paragraphIndex, charStart, charEnd,
-            new WordFormatSpec(bold, italic, underline, size, color, font, alignment, style, spaceBefore, spaceAfter, lineSpacing, list),
+            new WordFormatSpec(bold, italic, underline, size, color, font, alignment, style, spaceBefore, spaceAfter, lineSpacing, list, keepWithNext, keepTogether),
             cancellationToken);
 
     [McpServerTool(Name = "word_live_set_header_footer", Idempotent = false)]
@@ -188,6 +194,19 @@ public sealed class WordLiveTools(WordLiveService documents)
     public Task<WordDocumentInfo[]> ListDocuments(CancellationToken cancellationToken = default) =>
         documents.ListDocumentsAsync(cancellationToken);
 
+    [McpServerTool(Name = "word_live_create_document", Idempotent = false)]
+    [Description("Create a NEW document in the real Word application (visible to the user); launches Word when needed. " +
+                 "With path, saves it to disk as .docx immediately (fails if the file already exists); without path " +
+                 "the document stays unsaved until word_live_save is called with a path. " +
+                 "Seed paragraphs: {text, style}; style is a canonical name (Normal, Heading1..Heading9, Title, " +
+                 "Subtitle, Quote, IntenseQuote, ListParagraph, Caption); defaults to Normal. " +
+                 "Returns name, full path and saved state; use the name to address the document in other word_live_* tools.")]
+    public Task<WordDocumentInfo> CreateDocument(
+        [Description("Optional .docx path to save the new document to (must not exist)")] string? path = null,
+        [Description("Initial paragraphs; defaults to a single empty paragraph")] ParagraphSeed[]? paragraphs = null,
+        CancellationToken cancellationToken = default) =>
+        documents.CreateDocumentAsync(path, paragraphs, cancellationToken);
+
     [McpServerTool(Name = "word_live_open_document", Idempotent = true)]
     [Description("Open a document file from disk in the real Word application (visible to the user), " +
                  "or return it if already open. Launches Word when needed. Requires installed Word.")]
@@ -197,17 +216,26 @@ public sealed class WordLiveTools(WordLiveService documents)
         documents.OpenDocumentAsync(path, cancellationToken);
 
     [McpServerTool(Name = "word_live_save", Idempotent = true)]
-    [Description("Save a document open in Word to its file on disk.")]
+    [Description("Save a document open in Word to its file on disk. With path, saves the document to a new .docx " +
+                 "file (save-as; the target must not exist) — required for documents that were never saved.")]
     public async Task<object> Save(
         [Description("Open document name or full path")] string document,
+        [Description("Optional new .docx path to save to (save-as; must not exist)")] string? path = null,
         CancellationToken cancellationToken = default)
     {
-        await documents.SaveAsync(document, cancellationToken);
-        return new { document, saved = true };
+        await documents.SaveAsync(document, path, cancellationToken);
+        if (path is null)
+        {
+            return new { document, saved = true };
+        }
+
+        return new { document, saved = true, path };
     }
 
     [McpServerTool(Name = "word_live_close_document", Destructive = true, Idempotent = false)]
-    [Description("Close a document in Word. Unsaved changes are discarded unless saveChanges is true.")]
+    [Description("Close a document in Word. Unsaved changes are discarded unless saveChanges is true. " +
+                 "Closing the last open document also quits Word when the server launched it; " +
+                 "a Word instance the user opened themselves is left running.")]
     public async Task<object> CloseDocument(
         [Description("Open document name or full path")] string document,
         [Description("Save changes before closing (default false)")] bool saveChanges = false,
@@ -278,7 +306,7 @@ public sealed class WordLiveTools(WordLiveService documents)
         CancellationToken cancellationToken = default) =>
         new { comments = await documents.GetCommentsAsync(document, paragraphIndex, cancellationToken) };
 
-    [McpServerTool(Name = "word_live_set_comment", Destructive = true, Idempotent = true)]
+    [McpServerTool(Name = "word_live_set_comment", Destructive = true, Idempotent = false)]
     [Description("Set, replace or delete a comment in a document open in Word. The comment anchors to a " +
                  "paragraph char range (charStart..charEnd, 0-based, end exclusive; default: whole paragraph; " +
                  "an empty paragraph anchors at 0..0). Non-empty text creates/replaces the comment on that " +

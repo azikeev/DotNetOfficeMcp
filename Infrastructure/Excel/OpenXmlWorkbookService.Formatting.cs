@@ -1,3 +1,4 @@
+using OfficeDotNetMCP.Infrastructure.Io;
 using System.Text.RegularExpressions;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
@@ -21,14 +22,17 @@ public sealed partial class OpenXmlWorkbookService
         var bounds = RangeRef.Parse(range);
         ValidateFormatBounds(bounds);
         var full = paths.ValidateExistingFile(path);
-        using var doc = OpenWrite(full);
-        var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var sheetData = EnsureSheetData(part);
-        var editor = new StylesheetEditor(doc.WorkbookPart!);
-        ForEachCell(sheetData, bounds, cell => cell.StyleIndex = editor.ApplyNumberFormat(cell.StyleIndex?.Value, format));
-        editor.Save();
-        part.Worksheet!.Save();
-        return bounds.Address;
+        return AtomicFile.Edit(full, tmp =>
+        {
+            using var doc = OpenWrite(tmp);
+            var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var sheetData = EnsureSheetData(part);
+            var editor = new StylesheetEditor(doc.WorkbookPart!);
+            ForEachCell(sheetData, bounds, cell => cell.StyleIndex = editor.ApplyNumberFormat(cell.StyleIndex?.Value, format));
+            editor.Save();
+            part.Worksheet!.Save();
+            return bounds.Address;
+        });
     }
 
     public string SetFormat(string path, string sheet, string range, CellFormatSpec spec)
@@ -36,68 +40,77 @@ public sealed partial class OpenXmlWorkbookService
         var bounds = RangeRef.Parse(range);
         ValidateFormatBounds(bounds);
         var full = paths.ValidateExistingFile(path);
-        using var doc = OpenWrite(full);
-        var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var sheetData = EnsureSheetData(part);
-        var editor = new StylesheetEditor(doc.WorkbookPart!);
-        ForEachCell(sheetData, bounds, cell => cell.StyleIndex = editor.ApplyFormat(cell.StyleIndex?.Value, spec));
-        editor.Save();
-        part.Worksheet!.Save();
-        return bounds.Address;
+        return AtomicFile.Edit(full, tmp =>
+        {
+            using var doc = OpenWrite(tmp);
+            var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var sheetData = EnsureSheetData(part);
+            var editor = new StylesheetEditor(doc.WorkbookPart!);
+            ForEachCell(sheetData, bounds, cell => cell.StyleIndex = editor.ApplyFormat(cell.StyleIndex?.Value, spec));
+            editor.Save();
+            part.Worksheet!.Save();
+            return bounds.Address;
+        });
     }
 
     public string SetConditionalFormat(string path, string sheet, string range, ConditionalFormatSpec spec)
     {
         var bounds = RangeRef.Parse(range);
         var full = paths.ValidateExistingFile(path);
-        using var doc = OpenWrite(full);
-        var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var worksheet = part.Worksheet!;
-        var type = spec.Type?.ToLowerInvariant();
-
-        if (type == "clear")
+        return AtomicFile.Edit(full, tmp =>
         {
-            RemoveConditionalFormatting(worksheet, bounds);
+            using var doc = OpenWrite(tmp);
+            var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var worksheet = part.Worksheet!;
+            var type = spec.Type?.ToLowerInvariant();
+
+            if (type == "clear")
+            {
+                RemoveConditionalFormatting(worksheet, bounds);
+                worksheet.Save();
+                return bounds.Address;
+            }
+
+            var editor = new StylesheetEditor(doc.WorkbookPart!);
+            var rule = BuildCfRule(spec, type, editor, NextCfPriority(worksheet));
+            var cf = new ConditionalFormatting
+            {
+                SequenceOfReferences = new ListValue<StringValue> { InnerText = bounds.Address },
+            };
+            cf.Append(rule);
+            InsertConditionalFormatting(worksheet, cf);
+            editor.Save();
             worksheet.Save();
             return bounds.Address;
-        }
-
-        var editor = new StylesheetEditor(doc.WorkbookPart!);
-        var rule = BuildCfRule(spec, type, editor, NextCfPriority(worksheet));
-        var cf = new ConditionalFormatting
-        {
-            SequenceOfReferences = new ListValue<StringValue> { InnerText = bounds.Address },
-        };
-        cf.Append(rule);
-        InsertConditionalFormatting(worksheet, cf);
-        editor.Save();
-        worksheet.Save();
-        return bounds.Address;
+        });
     }
 
     public string SetDataValidation(string path, string sheet, string range, DataValidationSpec spec)
     {
         var bounds = RangeRef.Parse(range);
         var full = paths.ValidateExistingFile(path);
-        using var doc = OpenWrite(full);
-        var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var worksheet = part.Worksheet!;
-        var type = spec.Type?.ToLowerInvariant();
-
-        if (type == "clear")
+        return AtomicFile.Edit(full, tmp =>
         {
-            RemoveDataValidations(worksheet, bounds);
+            using var doc = OpenWrite(tmp);
+            var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var worksheet = part.Worksheet!;
+            var type = spec.Type?.ToLowerInvariant();
+
+            if (type == "clear")
+            {
+                RemoveDataValidations(worksheet, bounds);
+                worksheet.Save();
+                return bounds.Address;
+            }
+
+            var validation = BuildDataValidation(spec, type, bounds);
+            var validations = EnsureDataValidations(worksheet);
+            RemoveOverlappingValidations(validations, bounds);
+            validations.Append(validation);
+            validations.Count = (uint)validations.Elements<DataValidation>().Count();
             worksheet.Save();
             return bounds.Address;
-        }
-
-        var validation = BuildDataValidation(spec, type, bounds);
-        var validations = EnsureDataValidations(worksheet);
-        RemoveOverlappingValidations(validations, bounds);
-        validations.Append(validation);
-        validations.Count = (uint)validations.Elements<DataValidation>().Count();
-        worksheet.Save();
-        return bounds.Address;
+        });
     }
 
     private static void ValidateFormatBounds(RangeRef bounds)

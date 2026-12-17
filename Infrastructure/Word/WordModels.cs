@@ -22,7 +22,7 @@ public sealed record ReplaceResult(int ReplacedCount, ReplaceMatch[] Matches);
 /// <summary>
 /// Format attributes for word_*_set_format; only non-null values are applied.
 /// Bold/Italic/Underline/Size/Color/Font are character-level (applied to the char range);
-/// Alignment/Style/SpaceBefore/SpaceAfter/LineSpacing/List are paragraph-level.
+/// Alignment/Style/SpaceBefore/SpaceAfter/LineSpacing/List/KeepWithNext/KeepTogether are paragraph-level.
 /// </summary>
 public sealed record WordFormatSpec(
     bool? Bold = null,
@@ -36,7 +36,9 @@ public sealed record WordFormatSpec(
     double? SpaceBefore = null,
     double? SpaceAfter = null,
     double? LineSpacing = null,
-    string? List = null);
+    string? List = null,
+    bool? KeepWithNext = null,
+    bool? KeepTogether = null);
 
 public sealed record FormatResult(int ParagraphIndex, int CharStart, int CharEnd, string[] Applied);
 
@@ -101,8 +103,10 @@ public sealed record WordPropertiesSpec(
     IReadOnlyDictionary<string, System.Text.Json.JsonElement>? Custom = null);
 
 /// <summary>Comment anchored to a paragraph char range (0-based, end exclusive).
-/// Id is the w:id in file mode and the 1-based Comments index in live mode.</summary>
+/// Id is the w:id in file mode and the 1-based Comments index in live mode.
+/// EndParagraphIndex is the range's final paragraph for cross-paragraph ranges;
+/// null means the range ends in ParagraphIndex (live mode clamps to the start paragraph).</summary>
 public sealed record WordCommentInfo(int Id, int ParagraphIndex, int CharStart, int CharEnd,
-    string Author, string? Date, string Text);
+    string Author, string? Date, string Text, int? EndParagraphIndex = null);
 
 public sealed record WordCommentResult(int? CommentId, bool Commented);

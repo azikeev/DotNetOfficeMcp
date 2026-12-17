@@ -149,7 +149,8 @@ internal static class WordValidation
     {
         if (spec.Bold is null && spec.Italic is null && spec.Underline is null && spec.Size is null
             && spec.Color is null && spec.Font is null && spec.Alignment is null && spec.Style is null
-            && spec.SpaceBefore is null && spec.SpaceAfter is null && spec.LineSpacing is null && spec.List is null)
+            && spec.SpaceBefore is null && spec.SpaceAfter is null && spec.LineSpacing is null && spec.List is null
+            && spec.KeepWithNext is null && spec.KeepTogether is null)
         {
             throw OfficeMcpException.InvalidData("передайте хотя бы один атрибут форматирования.");
         }

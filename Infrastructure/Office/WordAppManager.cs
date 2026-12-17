@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
+using Microsoft.Office.Interop.Word;
 using OfficeDotNetMCP.Infrastructure.Com;
 using WordApplication = Microsoft.Office.Interop.Word.Application;
 using WordDocument = Microsoft.Office.Interop.Word.Document;
@@ -21,6 +22,7 @@ public sealed class WordAppManager(ComDispatcher com, ILogger<WordAppManager> lo
 
     private WordApplication? _app;
     private bool _launchedByUs;
+    private int _launchedPid;
 
     public static bool IsWordInstalled => Type.GetTypeFromProgID("Word.Application") is not null;
 
@@ -36,17 +38,47 @@ public sealed class WordAppManager(ComDispatcher com, ILogger<WordAppManager> lo
     {
         if (_app is not null)
         {
-            return _app;
+            var cached = Probe(_app);
+            if (cached is AppLiveness.Alive)
+            {
+                return _app;
+            }
+
+            if (cached is AppLiveness.Busy)
+            {
+                // Alive but not pumping messages: keep the reference and say so, instead of
+                // launching a second Word behind the dialog the user left open.
+                throw OfficeMcpException.Busy("Word");
+            }
+
+            // The cached instance has exited (the user closed their own Word) — drop the
+            // stale reference instead of failing every call.
+            logger.LogInformation("The cached Word instance has exited; dropping the stale reference.");
+            ComRelease.Release(_app);
+            _app = null;
+            _launchedByUs = false;
+            _launchedPid = 0;
         }
 
         if (RunningObjectTable.TryGetObject(IsWordAppMoniker, out var obj))
         {
             try
             {
-                _app = (WordApplication)obj;
-                _launchedByUs = false;
-                logger.LogInformation("Attached to a running Word instance (application moniker).");
-                return _app;
+                var candidate = (WordApplication)obj;
+                var liveness = Probe(candidate);
+                if (liveness is AppLiveness.Alive)
+                {
+                    _app = candidate;
+                    _launchedByUs = false;
+                    logger.LogInformation("Attached to a running Word instance (application moniker).");
+                    return _app;
+                }
+
+                ComRelease.Release(candidate);
+                if (liveness is AppLiveness.Busy)
+                {
+                    throw OfficeMcpException.Busy("Word");
+                }
             }
             catch (InvalidCastException)
             {
@@ -62,21 +94,55 @@ public sealed class WordAppManager(ComDispatcher com, ILogger<WordAppManager> lo
             {
                 try
                 {
-                    _app = document.Application;
-                    _launchedByUs = false;
-                    logger.LogInformation("Attached to a running Word instance (document moniker).");
-                    return _app;
+                    var candidate = document.Application;
+                    var liveness = Probe(candidate);
+                    if (liveness is AppLiveness.Alive)
+                    {
+                        _app = candidate;
+                        _launchedByUs = false;
+                        logger.LogInformation("Attached to a running Word instance (document moniker).");
+                        return _app;
+                    }
+
+                    ComRelease.Release(candidate);
+                    if (liveness is AppLiveness.Busy)
+                    {
+                        throw OfficeMcpException.Busy("Word");
+                    }
+                }
+                catch (Exception ex) when (OfficeAppHealth.IsDeadConnection(ex))
+                {
+                    // The document died between the ROT lookup and the Application access.
                 }
                 finally
                 {
                     ComRelease.Release(document);
                 }
             }
-
-            ComRelease.Release(docObj);
+            else
+            {
+                ComRelease.Release(docObj);
+            }
         }
 
         return null;
+    }
+
+    private static AppLiveness Probe(WordApplication app)
+    {
+        try
+        {
+            _ = app.Name;
+            return AppLiveness.Alive;
+        }
+        catch (Exception ex) when (OfficeAppHealth.IsDeadConnection(ex))
+        {
+            return AppLiveness.Dead;
+        }
+        catch (Exception ex) when (OfficeAppHealth.IsBusyConnection(ex))
+        {
+            return AppLiveness.Busy;
+        }
     }
 
     private static bool IsWordAppMoniker(string displayName) =>
@@ -96,6 +162,7 @@ public sealed class WordAppManager(ComDispatcher com, ILogger<WordAppManager> lo
         }
 
         var type = Type.GetTypeFromProgID("Word.Application") ?? throw OfficeMcpException.WordNotInstalled();
+        var snapshot = OfficeAppHealth.SnapshotProcessIds("WINWORD");
 
         WordApplication app;
         try
@@ -109,9 +176,63 @@ public sealed class WordAppManager(ComDispatcher com, ILogger<WordAppManager> lo
 
         _app = app;
         _launchedByUs = true;
+        _launchedPid = OfficeAppHealth.FindNewProcessId("WINWORD", snapshot);
         app.Visible = true; // Live mode: changes must be visible to the user.
         logger.LogInformation("Launched a new Word instance.");
         return app;
+    }
+
+    /// <summary>Quits the Word we launched once its last document is closed; a user's own instance is left alone.</summary>
+    public System.Threading.Tasks.Task QuitIfIdleAsync(CancellationToken cancellationToken = default) =>
+        com.InvokeAsync(QuitIfIdle, cancellationToken);
+
+    internal void WarnCleanup(Exception ex) =>
+        logger.LogWarning(ex, "Ошибка очистки после закрытия документа Word.");
+
+    internal void QuitIfIdle()
+    {
+        if (_app is null || !_launchedByUs)
+        {
+            return;
+        }
+
+        var app = _app;
+        var documents = app.Documents;
+        int count;
+        try
+        {
+            count = documents.Count;
+        }
+        finally
+        {
+            ComRelease.Release(documents);
+        }
+
+        if (count > 0)
+        {
+            return;
+        }
+
+        _app = null;
+        _launchedByUs = false;
+        var pid = _launchedPid;
+        _launchedPid = 0;
+        try
+        {
+            object saveChanges = WdSaveOptions.wdDoNotSaveChanges;
+            object originalFormat = Type.Missing;
+            object routeDocument = Type.Missing;
+            app.Quit(ref saveChanges, ref originalFormat, ref routeDocument);
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(app);
+        }
+
+        // Word stays alive after Quit while any external client holds a ROT reference — wait
+        // so the next call never attaches to the dying instance.
+        OfficeAppHealth.WaitForExit(pid, logger);
+        logger.LogInformation("Quit the launched Word instance after its last document was closed.");
     }
 
     public void Dispose()

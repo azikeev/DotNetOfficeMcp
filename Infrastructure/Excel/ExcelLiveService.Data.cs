@@ -39,8 +39,8 @@ public sealed partial class ExcelLiveService
                         {
                             cell = ws.Range[address];
                             var value = ConvertScalar(cell.Value2);
-                            var formula = cell.Formula as string;
-                            matches.Add(new FindMatch(ws.Name, address, value, formula is not null && formula.StartsWith('=') ? formula : null));
+                            var formula = cell.HasFormula is true ? cell.Formula as string : null;
+                            matches.Add(new FindMatch(ws.Name, address, value, formula));
                             if (matches.Count >= MaxFindResults)
                             {
                                 return new FindResult(matches.ToArray(), true);
@@ -90,8 +90,8 @@ public sealed partial class ExcelLiveService
                         {
                             cell = ws.Range[address];
                             var value = ConvertScalar(cell.Value2);
-                            var formula = cell.Formula as string;
-                            formula = formula is not null && formula.StartsWith('=') ? formula : null;
+                            var isFormula = cell.HasFormula is true;
+                            var formula = isFormula ? cell.Formula as string : null;
                             var text = SearchText(value, formula, inFormulas);
                             if (text is null)
                             {
@@ -99,14 +99,23 @@ public sealed partial class ExcelLiveService
                             }
 
                             var newText = matchEntireCell ? replacement : text.Replace(find, replacement, comparison);
-                            var content = ToCellContent(newText);
-                            if (content is string s && s.StartsWith('='))
+                            if (!matchEntireCell && !isFormula && value is string)
                             {
-                                cell.Formula = s;
+                                // A partial edit of a text constant stays literal text (apostrophe
+                                // prefix): leading zeros and boolean-looking results are not reinterpreted.
+                                cell.Formula = "'" + newText;
                             }
                             else
                             {
-                                cell.Value2 = content;
+                                var content = ToCellContent(newText);
+                                if (content is string s && s.StartsWith('='))
+                                {
+                                    cell.Formula = !matchEntireCell && !isFormula ? "'" + s : s;
+                                }
+                                else
+                                {
+                                    cell.Value2 = content;
+                                }
                             }
 
                             count++;
@@ -148,10 +157,11 @@ public sealed partial class ExcelLiveService
             ExcelWorksheet? destWs = null;
             ExcelRange? src = null;
             ExcelRange? dest = null;
+            var separateDest = destSheet is not null;
             try
             {
                 ws = GetWorksheet(wb, sheet);
-                destWs = destSheet is null ? ws : GetWorksheet(wb, destSheet);
+                destWs = separateDest ? GetWorksheet(wb, destSheet!) : ws;
                 src = ws.Range[sourceBounds.Address];
                 dest = destWs.Range[destStart.Address];
                 src.Copy(dest);
@@ -160,7 +170,8 @@ public sealed partial class ExcelLiveService
             finally
             {
                 ComRelease.Release(dest, src);
-                if (!ReferenceEquals(destWs, ws))
+                // Count acquisitions by branch: an explicit destSheet is a separate RCW even on the same sheet.
+                if (separateDest)
                 {
                     ComRelease.Release(destWs);
                 }
@@ -185,26 +196,33 @@ public sealed partial class ExcelLiveService
             ExcelWorksheet? destWs = null;
             ExcelRange? src = null;
             ExcelRange? dest = null;
+            var separateDest = destSheet is not null;
+            var copied = false;
             try
             {
                 ws = GetWorksheet(wb, sheet);
-                destWs = destSheet is null ? ws : GetWorksheet(wb, destSheet);
+                destWs = separateDest ? GetWorksheet(wb, destSheet!) : ws;
                 src = ws.Range[sourceBounds.Address];
                 dest = destWs.Range[destStart.Address];
                 src.Copy();
+                copied = true;
                 dest.PasteSpecial(pasteType, ExcelInterop.XlPasteSpecialOperation.xlPasteSpecialOperationNone, false, transpose);
-                var app = apps.TryGetRunningApplication();
-                if (app is not null)
-                {
-                    app.CutCopyMode = (ExcelInterop.XlCutCopyMode)0; // clear the marching-ants clipboard (app RCW is manager-owned)
-                }
-
                 return destBounds.Address;
             }
             finally
             {
+                // Clear the marching-ants clipboard even if PasteSpecial failed after Copy.
+                if (copied)
+                {
+                    var app = apps.TryGetRunningApplication();
+                    if (app is not null)
+                    {
+                        app.CutCopyMode = (ExcelInterop.XlCutCopyMode)0; // app RCW is manager-owned
+                    }
+                }
+
                 ComRelease.Release(dest, src);
-                if (!ReferenceEquals(destWs, ws))
+                if (separateDest)
                 {
                     ComRelease.Release(destWs);
                 }
@@ -315,12 +333,20 @@ public sealed partial class ExcelLiveService
             var wb = AcquireWorkbook(workbook);
             ExcelWorksheet? ws = null;
             ExcelRange? rng = null;
+            ExcelInterop.ListObject? table = null;
             try
             {
                 ws = GetWorksheet(wb, sheet);
+                table = FindTable(ws, bounds);
                 if (clear)
                 {
-                    if (ws.AutoFilterMode)
+                    if (table is not null)
+                    {
+                        // A table owns its AutoFilter (Worksheet.AutoFilterMode stays false);
+                        // removing it shows all rows and drops the criteria from the table.
+                        table.ShowAutoFilter = false;
+                    }
+                    else if (ws.AutoFilterMode)
                     {
                         ws.AutoFilterMode = false;
                     }
@@ -331,7 +357,8 @@ public sealed partial class ExcelLiveService
                 rng = ws.Range[bounds.Address];
                 if (column is not null && criteria1 is not null)
                 {
-                    var field = CellRef.ParseColumn(column) - bounds.Start.Column + 1;
+                    var columnIndex = CellRef.ParseColumn(column);
+                    var field = columnIndex - bounds.Start.Column + 1;
                     if (field < 1 || field > bounds.ColumnCount)
                     {
                         throw OfficeMcpException.InvalidData($"столбец фильтра '{column}' вне диапазона {bounds.Address}");
@@ -340,19 +367,40 @@ public sealed partial class ExcelLiveService
                     var operatorValue = string.Equals(op, "or", StringComparison.OrdinalIgnoreCase)
                         ? ExcelInterop.XlAutoFilterOperator.xlOr
                         : ExcelInterop.XlAutoFilterOperator.xlAnd;
-                    rng.AutoFilter(field, criteria1, operatorValue, criteria2 ?? Type.Missing);
-                }
-                else if (!ws.AutoFilterMode)
-                {
-                    // Field=1 with no criteria enables the dropdowns without filtering rows.
-                    rng.AutoFilter(1, Type.Missing, ExcelInterop.XlAutoFilterOperator.xlAnd, Type.Missing, true);
+                    if (table is not null)
+                    {
+                        // A table owns its AutoFilter: Field counts from the table's own left edge
+                        // and the filter applies to the whole table even when the request names a part.
+                        ExcelRange? tableRange = null;
+                        try
+                        {
+                            tableRange = table.Range;
+                            var tb = RangeRef.Parse((string)tableRange.Address[false, false]);
+                            var tableField = columnIndex - tb.Start.Column + 1;
+                            if (tableField < 1 || tableField > tb.ColumnCount)
+                            {
+                                throw OfficeMcpException.InvalidData($"столбец фильтра '{column}' вне таблицы {tb.Address}");
+                            }
+
+                            tableRange.AutoFilter(tableField, criteria1, operatorValue, criteria2 ?? Type.Missing);
+                        }
+                        finally
+                        {
+                            ComRelease.Release(tableRange);
+                        }
+                    }
+                    else
+                    {
+                        rng.AutoFilter(field, criteria1, operatorValue, criteria2 ?? Type.Missing);
+                    }
                 }
 
-                return DescribeFilter(ws, sheet);
+                // No criteria and no clear: report the current status without mutating it.
+                return DescribeFilter(ws, sheet, table);
             }
             finally
             {
-                ComRelease.Release(rng, ws, wb);
+                ComRelease.Release(table, rng, ws, wb);
             }
         }, cancellationToken);
     }
@@ -402,13 +450,21 @@ public sealed partial class ExcelLiveService
     /// <summary>Collects matching cell addresses via Find/FindNext, stopping when the search wraps around.</summary>
     private static List<string> FindAddresses(ExcelWorksheet ws, string query, bool inFormulas, bool matchCase, bool whole)
     {
+        // Literal search like File mode: Excel Find treats * and ? as wildcards and ~ as
+        // the escape character, so escape all three (tilde first).
+        var literalQuery = query.Replace("~", "~~").Replace("*", "~*").Replace("?", "~?");
         var result = new List<string>();
         ExcelRange? used = null;
+        ExcelRange? last = null;
         ExcelRange? found = null;
         try
         {
             used = ws.UsedRange;
-            found = used.Find(query,
+            // Find starts AFTER the After cell: anchoring it to the last cell makes the
+            // search begin at the top-left, so addresses come in File-mode row order.
+            last = (ExcelRange)used.Cells[used.Cells.Count];
+            found = used.Find(literalQuery,
+                After: last,
                 LookIn: inFormulas ? ExcelInterop.XlFindLookIn.xlFormulas : ExcelInterop.XlFindLookIn.xlValues,
                 LookAt: whole ? ExcelInterop.XlLookAt.xlWhole : ExcelInterop.XlLookAt.xlPart,
                 SearchOrder: ExcelInterop.XlSearchOrder.xlByRows,
@@ -436,25 +492,38 @@ public sealed partial class ExcelLiveService
         }
         finally
         {
-            ComRelease.Release(found, used);
+            ComRelease.Release(found, last, used);
         }
 
         return result;
     }
 
-    private static FilterResult DescribeFilter(ExcelWorksheet ws, string sheet)
+    private static FilterResult DescribeFilter(ExcelWorksheet ws, string sheet, ExcelInterop.ListObject? table)
     {
-        if (!ws.AutoFilterMode)
-        {
-            return new FilterResult(sheet, false, false, null);
-        }
-
         ExcelInterop.AutoFilter? autoFilter = null;
         ExcelRange? filterRange = null;
         ExcelInterop.Filters? filters = null;
         try
         {
-            autoFilter = ws.AutoFilter;
+            if (table is not null)
+            {
+                if (!table.ShowAutoFilter)
+                {
+                    return new FilterResult(sheet, false, false, null);
+                }
+
+                autoFilter = table.AutoFilter;
+            }
+            else
+            {
+                if (!ws.AutoFilterMode)
+                {
+                    return new FilterResult(sheet, false, false, null);
+                }
+
+                autoFilter = ws.AutoFilter;
+            }
+
             filterRange = autoFilter.Range;
             var address = (string)filterRange.Address[false, false];
             filters = autoFilter.Filters;
@@ -481,6 +550,49 @@ public sealed partial class ExcelLiveService
         finally
         {
             ComRelease.Release(filters, filterRange, autoFilter);
+        }
+    }
+
+    /// <summary>The table whose range overlaps the requested bounds (largest overlap wins);
+    /// null when the range is not part of a table. Neighbouring tables are never matched.</summary>
+    private static ExcelInterop.ListObject? FindTable(ExcelWorksheet ws, RangeRef bounds)
+    {
+        ExcelInterop.ListObjects? tables = null;
+        try
+        {
+            tables = ws.ListObjects;
+            ExcelInterop.ListObject? best = null;
+            var bestOverlap = 0;
+            for (var i = 1; i <= tables.Count; i++)
+            {
+                var table = tables[i];
+                ExcelRange? range = null;
+                try
+                {
+                    range = table.Range;
+                    var tb = RangeRef.Parse((string)range.Address[false, false]);
+                    var rows = Math.Min(tb.End.Row, bounds.End.Row) - Math.Max(tb.Start.Row, bounds.Start.Row) + 1;
+                    var cols = Math.Min(tb.End.Column, bounds.End.Column) - Math.Max(tb.Start.Column, bounds.Start.Column) + 1;
+                    var overlap = rows > 0 && cols > 0 ? rows * cols : 0;
+                    if (overlap > bestOverlap)
+                    {
+                        ComRelease.Release(best);
+                        best = table;
+                        bestOverlap = overlap;
+                        table = null;
+                    }
+                }
+                finally
+                {
+                    ComRelease.Release(range, table);
+                }
+            }
+
+            return best;
+        }
+        finally
+        {
+            ComRelease.Release(tables);
         }
     }
 

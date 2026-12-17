@@ -13,6 +13,45 @@ namespace OfficeDotNetMCP.Infrastructure.Excel;
 /// </summary>
 public sealed partial class ExcelLiveService
 {
+    public Task<string[]> AddSheetAsync(string workbook, string name, int? position = null, CancellationToken cancellationToken = default) =>
+        com.InvokeAsync(() =>
+        {
+            OpenXmlWorkbookService.ValidateSheetName(name);
+            var wb = AcquireWorkbook(workbook);
+            Microsoft.Office.Interop.Excel.Sheets? worksheets = null;
+            ExcelWorksheet? last = null;
+            ExcelWorksheet? added = null;
+            var mutated = false;
+            try
+            {
+                EnsureNameFree(wb, name, exclude: null);
+                var names = SheetNames(wb);
+                // Validate before mutating so a bad position never leaves a stray sheet behind.
+                CheckInsertPosition(position, names.Length);
+
+                worksheets = wb.Worksheets;
+                last = GetWorksheet(wb, names[^1]);
+                // Rename immediately after Add so the localized default name never collides.
+                added = (ExcelWorksheet)worksheets.Add(After: last);
+                mutated = true;
+                added.Name = name;
+                if (position is { } pos)
+                {
+                    MoveWithin(wb, added, name, pos);
+                }
+
+                return SheetNames(wb);
+            }
+            catch (Exception ex) when (mutated && ex is not OfficeMcpException)
+            {
+                throw UncertainMutation("добавление листа", ex);
+            }
+            finally
+            {
+                ComRelease.Release(added, last, worksheets, wb);
+            }
+        }, cancellationToken);
+
     public Task<string[]> DeleteSheetAsync(string workbook, string sheet, CancellationToken cancellationToken = default) =>
         com.InvokeAsync(() =>
         {
@@ -79,14 +118,18 @@ public sealed partial class ExcelLiveService
             ExcelWorksheet? ws = null;
             ExcelWorksheet? last = null;
             ExcelWorksheet? copy = null;
+            var mutated = false;
             try
             {
                 OpenXmlWorkbookService.ValidateSheetName(newName);
                 ws = GetWorksheet(wb, sheet);
                 EnsureNameFree(wb, newName, exclude: null);
                 var names = SheetNames(wb);
+                // Validate position and name against all tabs before ws.Copy creates the clone.
+                CheckInsertPosition(position, names.Length);
                 last = GetWorksheet(wb, names[^1]);
                 ws.Copy(After: last);
+                mutated = true;
                 copy = (ExcelWorksheet)wb.ActiveSheet;
                 copy.Name = newName;
                 if (position is { } pos)
@@ -95,6 +138,10 @@ public sealed partial class ExcelLiveService
                 }
 
                 return SheetNames(wb);
+            }
+            catch (Exception ex) when (mutated && ex is not OfficeMcpException)
+            {
+                throw UncertainMutation("копирование листа", ex);
             }
             finally
             {
@@ -387,15 +434,8 @@ public sealed partial class ExcelLiveService
             }
         }, cancellationToken);
 
-    private static (int Start, int End) ValidateBand(int start, int count, int max)
-    {
-        if (start < 1 || count < 1 || start + count - 1 > max)
-        {
-            throw OfficeMcpException.InvalidData($"диапазон структурной операции выходит за пределы листа (start={start}, count={count})");
-        }
-
-        return (start, start + count - 1);
-    }
+    private static (int Start, int End) ValidateBand(int start, int count, int max) =>
+        ExcelRangeLimits.Band(start, count, max);
 
     private static void ValidateRowHeight(double? height)
     {
@@ -428,12 +468,52 @@ public sealed partial class ExcelLiveService
 
     private static void EnsureNameFree(ExcelWorkbook wb, string name, string? exclude)
     {
-        if (SheetNames(wb).Any(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase) &&
-                                    !string.Equals(n, exclude, StringComparison.OrdinalIgnoreCase)))
+        if (AllSheetNames(wb).Any(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase) &&
+                                       !string.Equals(n, exclude, StringComparison.OrdinalIgnoreCase)))
         {
             throw OfficeMcpException.InvalidData($"лист '{name}' уже существует");
         }
     }
+
+    /// <summary>Names of every tab (worksheets and chart sheets) so a new sheet name cannot collide
+    /// with a chart sheet that SheetNames (worksheets only) would miss.</summary>
+    private static string[] AllSheetNames(ExcelWorkbook wb)
+    {
+        var sheets = wb.Sheets;
+        try
+        {
+            var names = new string[sheets.Count];
+            for (var i = 1; i <= sheets.Count; i++)
+            {
+                dynamic sheet = sheets[i];
+                names[i - 1] = (string)sheet.Name;
+                ComRelease.Release((object)sheet);
+            }
+
+            return names;
+        }
+        finally
+        {
+            ComRelease.Release(sheets);
+        }
+    }
+
+    /// <summary>Valid 1-based insert position for Add/Copy: 1…sheetCount+1 (the new tab may go last).</summary>
+    private static void CheckInsertPosition(int? position, int sheetCount)
+    {
+        if (position is { } p && (p < 1 || p > sheetCount + 1))
+        {
+            throw OfficeMcpException.InvalidData($"позиция должна быть от 1 до {sheetCount + 1}");
+        }
+    }
+
+    /// <summary>A COM failure after an irreversible change leaves the workbook in an unconfirmed
+    /// state; the caller must inspect it before retrying (the dispatcher never retries).</summary>
+    private static OfficeMcpException UncertainMutation(string operation, Exception inner) =>
+        new(OfficeErrorCode.ComCallFailed,
+            $"{operation} прервано после изменения книги",
+            "состояние не подтверждено — проверьте книгу перед повтором",
+            inner);
 
     private static void EnsureNotLastVisible(ExcelWorkbook wb, ExcelWorksheet target)
     {

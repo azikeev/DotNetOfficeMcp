@@ -537,21 +537,15 @@ public sealed partial class ExcelLiveService
             return [GetWorksheet(workbook, sheet)];
         }
 
-        var result = new List<ExcelWorksheet>();
         var sheets = workbook.Worksheets;
         try
         {
-            for (var i = 1; i <= sheets.Count; i++)
-            {
-                result.Add((ExcelWorksheet)sheets[i]);
-            }
+            return ComCollection.Acquire(sheets.Count, i => (ExcelWorksheet)sheets[i], static ws => ComRelease.Release(ws));
         }
         finally
         {
             ComRelease.Release(sheets);
         }
-
-        return result;
     }
 
     /// <summary>

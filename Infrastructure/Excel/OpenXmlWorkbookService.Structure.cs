@@ -21,69 +21,251 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var workbookPart = doc.WorkbookPart!;
-        var sheets = workbookPart.Workbook!.Descendants<Sheet>().ToList();
-        var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
-        if (sheets.Count == 1)
+        return AtomicFile.Edit(full, tmp =>
         {
-            throw OfficeMcpException.InvalidData("в книге должен остаться хотя бы один лист");
+            using var doc = OpenWrite(tmp);
+            var workbookPart = doc.WorkbookPart!;
+            var sheets = workbookPart.Workbook!.Descendants<Sheet>().ToList();
+            var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
+            var target = sheets[index];
+            var remainingSheets = sheets.Where((_, i) => i != index).ToList();
+            // Excel refuses to open a workbook without at least one visible sheet; hidden/veryHidden don't count.
+            if (!remainingSheets.Any(s => s.State is null || s.State.Value == SheetStateValues.Visible))
+            {
+                throw OfficeMcpException.InvalidData("в книге должен остаться хотя бы один видимый лист");
+            }
+
+            var part = workbookPart.GetPartById(target.Id!);
+            var remaining = remainingSheets.Select(s => s.Name!.Value!).ToArray();
+            var deletedName = target.Name!.Value!;
+            var sheetOrderBeforeDelete = sheets.Select(s => s.Name!.Value!).ToList();
+            var deletedTableNames = part is WorksheetPart deletedWorksheet
+                ? deletedWorksheet.TableDefinitionParts
+                    .Select(tp => tp.Table)
+                    .Where(t => t is not null)
+                    .SelectMany(t => new[] { t!.Name?.Value, t.DisplayName?.Value })
+                    .Where(n => !string.IsNullOrEmpty(n))
+                    .Select(n => n!)
+                    .ToList()
+                : new List<string>();
+            target.Remove();
+            workbookPart.DeletePart(part);
+            RemapLocalNames(workbookPart, oldOrder: sheets, newOrder: remainingSheets);
+            var seeds = RewriteDeletedSheetRefs(workbookPart, deletedName);
+            InvalidateDependentCaches(workbookPart, seeds, sheetOrderBeforeDelete, deletedName, deletedTableNames);
+            MarkFullRecalcOnLoad(workbookPart);
+            workbookPart.Workbook.Save();
+            return remaining;
+        });
+    }
+
+    /// <summary>Turns direct internal references to a deleted sheet into #REF! across cell
+    /// formulas, conditional-formatting/validation formulas, names, tables and charts. A plain
+    /// reference that collapses to exactly #REF! gets an error cache so file reads show it
+    /// immediately; a compound formula whose result is unknown loses its cache (and shared-formula
+    /// followers of a changed master lose theirs) so a values paste is rejected until recalc.
+    /// Recreating a sheet with the same name later cannot resurrect the reference. Literals and
+    /// external refs survive. Returns the changed cells/names as seeds for transitive cache
+    /// invalidation (R14-01).</summary>
+    private static StaleSeeds RewriteDeletedSheetRefs(WorkbookPart workbookPart, string deletedName)
+    {
+        var seeds = new StaleSeeds();
+        var sheetNames = new Dictionary<WorksheetPart, string>();
+        var currentSheets = workbookPart.Workbook!.Descendants<Sheet>().Select(s => s.Name!.Value!).ToList();
+        foreach (var (s, part) in GridSheets(workbookPart))
+        {
+            sheetNames[part] = s.Name!.Value!;
         }
 
-        var target = sheets[index];
-        var part = (WorksheetPart)workbookPart.GetPartById(target.Id!);
-        var remaining = sheets.Where((_, i) => i != index).Select(s => s.Name!.Value!).ToArray();
-        target.Remove();
-        workbookPart.DeletePart(part);
-        RemapLocalNames(workbookPart, oldOrder: sheets, newOrder: sheets.Where((_, i) => i != index).ToList());
-        workbookPart.Workbook.Save();
-        return remaining;
+        foreach (var worksheetPart in workbookPart.WorksheetParts)
+        {
+            var worksheet = worksheetPart.Worksheet!;
+            var sheetName = sheetNames[worksheetPart];
+            var changed = false;
+            var changedShared = new HashSet<uint>();
+            foreach (var cell in worksheet.Descendants<Cell>().ToList())
+            {
+                if (cell.CellFormula is not { } formula)
+                {
+                    continue;
+                }
+
+                var rewritten = RewriteSheetRefs(formula.Text, deletedName, "", deleted: true);
+                if (rewritten != formula.Text)
+                {
+                    formula.Text = rewritten;
+                    if (rewritten == "#REF!")
+                    {
+                        // A plain reference collapses to a known #REF! error.
+                        cell.DataType = CellValues.Error;
+                        cell.CellValue = new CellValue("#REF!");
+                    }
+                    else
+                    {
+                        // Compound formula (IFERROR(...), SUM(#REF!), ...): the real result is
+                        // unknown until recalc. Drop the stale cache so a values paste is rejected
+                        // instead of freezing a false #REF! constant.
+                        cell.CellValue = null;
+                        cell.DataType = null;
+                    }
+
+                    if (formula.SharedIndex is { } si)
+                    {
+                        changedShared.Add(si.Value);
+                    }
+
+                    if (cell.CellReference?.Value is { } reference)
+                    {
+                        seeds.Cells.Add((sheetName, reference));
+                    }
+
+                    changed = true;
+                }
+            }
+
+            // Shared-formula followers carry no formula text of their own; when the master of a
+            // group changed, their caches are equally stale. Clear them (keep f/si/ref intact).
+            if (changedShared.Count > 0)
+            {
+                foreach (var cell in worksheet.Descendants<Cell>().ToList())
+                {
+                    if (cell.CellFormula is { } f && f.SharedIndex is { } si &&
+                        changedShared.Contains(si.Value) && string.IsNullOrEmpty(f.Text))
+                    {
+                        cell.CellValue = null;
+                        cell.DataType = null;
+                        if (cell.CellReference?.Value is { } reference)
+                        {
+                            seeds.Cells.Add((sheetName, reference));
+                        }
+                        changed = true;
+                    }
+                }
+            }
+
+            changed |= RewriteFormulas(worksheet.Descendants<Formula>(), deletedName, "", deleted: true);
+            changed |= RewriteFormulas(worksheet.Descendants<Formula1>(), deletedName, "", deleted: true);
+            changed |= RewriteFormulas(worksheet.Descendants<Formula2>(), deletedName, "", deleted: true);
+            if (changed)
+            {
+                worksheet.Save();
+            }
+
+            foreach (var tablePart in worksheetPart.TableDefinitionParts)
+            {
+                if (tablePart.Table is { } table &&
+                    RewriteFormulas(table.Descendants<CalculatedColumnFormula>(), deletedName, "", deleted: true))
+                {
+                    table.Save();
+                }
+            }
+
+            if (worksheetPart.DrawingsPart is { } drawingsPart)
+            {
+                foreach (var chartPart in drawingsPart.ChartParts)
+                {
+                    if (chartPart.ChartSpace is { } chartSpace &&
+                        RewriteFormulas(chartSpace.Descendants<DocumentFormat.OpenXml.Drawing.Charts.Formula>(), deletedName, "", deleted: true))
+                    {
+                        chartSpace.Save();
+                    }
+                }
+            }
+        }
+
+        foreach (var name in workbookPart.Workbook!.Descendants<DefinedName>())
+        {
+            var rewritten = RewriteSheetRefs(name.Text, deletedName, "", deleted: true);
+            if (rewritten != name.Text)
+            {
+                name.Text = rewritten;
+                var scope = name.LocalSheetId is { } id && (int)id.Value < currentSheets.Count
+                    ? currentSheets[(int)id.Value]
+                    : null;
+                seeds.Names.Add(NameKey.Create(scope, name.Name!.Value!));
+            }
+        }
+
+        return seeds;
     }
 
     public string RenameSheet(string path, string sheet, string newName)
+    {
+        RenameSheetWithSheets(path, sheet, newName);
+        return newName;
+    }
+
+    internal SheetChangeResult RenameSheetWithSheets(string path, string sheet, string newName)
     {
         ValidateSheetName(newName);
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var workbookPart = doc.WorkbookPart!;
-        var sheets = workbookPart.Workbook!.Descendants<Sheet>().ToList();
-        var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
-        var oldName = sheets[index].Name!.Value!;
-        if (sheets.Where((s, i) => i != index).Any(s => string.Equals(s.Name, newName, StringComparison.OrdinalIgnoreCase)))
+        var names = AtomicFile.Edit(full, tmp =>
         {
-            throw OfficeMcpException.InvalidData($"лист '{newName}' уже существует");
-        }
-
-        sheets[index].Name = newName;
-        foreach (var worksheetPart in workbookPart.WorksheetParts)
-        {
-            var changed = false;
-            foreach (var formula in worksheetPart.Worksheet!.Descendants<CellFormula>())
+            using var doc = OpenWrite(tmp);
+            var workbookPart = doc.WorkbookPart!;
+            var sheets = workbookPart.Workbook!.Descendants<Sheet>().ToList();
+            var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
+            var oldName = sheets[index].Name!.Value!;
+            var orderBefore = sheets.Select(s => s.Name!.Value!).ToList();
+            if (sheets.Where((s, i) => i != index).Any(s => string.Equals(s.Name, newName, StringComparison.OrdinalIgnoreCase)))
             {
-                var rewritten = RewriteSheetRefs(formula.Text, oldName, newName);
-                if (rewritten != formula.Text)
+                throw OfficeMcpException.InvalidData($"лист '{newName}' уже существует");
+            }
+
+            sheets[index].Name = newName;
+            foreach (var worksheetPart in workbookPart.WorksheetParts)
+            {
+                // Cell formulas plus conditional-formatting and data-validation formulas.
+                var changed = RewriteFormulas(worksheetPart.Worksheet!.Descendants<CellFormula>(), oldName, newName);
+                changed |= RewriteFormulas(worksheetPart.Worksheet.Descendants<Formula>(), oldName, newName);
+                changed |= RewriteFormulas(worksheetPart.Worksheet.Descendants<Formula1>(), oldName, newName);
+                changed |= RewriteFormulas(worksheetPart.Worksheet.Descendants<Formula2>(), oldName, newName);
+                if (changed)
                 {
-                    formula.Text = rewritten;
-                    changed = true;
+                    worksheetPart.Worksheet.Save();
+                }
+
+                foreach (var tablePart in worksheetPart.TableDefinitionParts)
+                {
+                    if (tablePart.Table is { } table &&
+                        RewriteFormulas(table.Descendants<CalculatedColumnFormula>(), oldName, newName))
+                    {
+                        table.Save();
+                    }
+                }
+
+                if (worksheetPart.DrawingsPart is { } drawingsPart)
+                {
+                    foreach (var chartPart in drawingsPart.ChartParts)
+                    {
+                        if (chartPart.ChartSpace is { } chartSpace &&
+                            RewriteFormulas(chartSpace.Descendants<DocumentFormat.OpenXml.Drawing.Charts.Formula>(), oldName, newName))
+                        {
+                            chartSpace.Save();
+                        }
+                    }
                 }
             }
 
-            if (changed)
+            foreach (var name in workbookPart.Workbook.Descendants<DefinedName>())
             {
-                worksheetPart.Worksheet.Save();
+                name.Text = RewriteSheetRefs(name.Text, oldName, newName);
             }
-        }
 
-        foreach (var name in workbookPart.Workbook.Descendants<DefinedName>())
-        {
-            name.Text = RewriteSheetRefs(name.Text, oldName, newName);
-        }
-
-        MarkFullRecalcOnLoad(workbookPart);
-        workbookPart.Workbook.Save();
-        return newName;
+            // R17-01: re-run the dependency graph so formulas resolving the old name indirectly
+            // (INDIRECT over a literal or a cell-built address) and their dependents lose stale caches.
+            var changes = new WorkbookChanges
+            {
+                Structural = true,
+                OrderBefore = orderBefore,
+                OrderAfter = sheets.Select(s => s.Name!.Value!).ToList(),
+            };
+            FinishChanges(doc, changes);
+            return sheets.Select(s => s.Name!.Value!).ToArray();
+        });
+        return new SheetChangeResult(full, names);
     }
 
     public string[] MoveSheet(string path, string sheet, int position)
@@ -91,37 +273,44 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var workbookPart = doc.WorkbookPart!;
-        var sheetsElement = workbookPart.Workbook!.GetFirstChild<Sheets>()!;
-        var sheets = sheetsElement.Elements<Sheet>().ToList();
-        var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
-        if (position < 1 || position > sheets.Count)
+        return AtomicFile.Edit(full, tmp =>
         {
-            throw OfficeMcpException.InvalidData($"позиция должна быть от 1 до {sheets.Count}");
-        }
-
-        if (index != position - 1)
-        {
-            var oldOrder = sheets.ToList();
-            var target = sheets[index];
-            sheets.RemoveAt(index);
-            sheets.Insert(position - 1, target);
-            foreach (var s in sheetsElement.Elements<Sheet>().ToList())
+            using var doc = OpenWrite(tmp);
+            var workbookPart = doc.WorkbookPart!;
+            var sheetsElement = workbookPart.Workbook!.GetFirstChild<Sheets>()!;
+            var sheets = sheetsElement.Elements<Sheet>().ToList();
+            var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
+            if (position < 1 || position > sheets.Count)
             {
-                s.Remove();
+                throw OfficeMcpException.InvalidData($"позиция должна быть от 1 до {sheets.Count}");
             }
 
-            foreach (var s in sheets)
+            if (index != position - 1)
             {
-                sheetsElement.Append(s);
+                var oldOrder = sheets.ToList();
+                var target = sheets[index];
+                sheets.RemoveAt(index);
+                sheets.Insert(position - 1, target);
+                foreach (var s in sheetsElement.Elements<Sheet>().ToList())
+                {
+                    s.Remove();
+                }
+
+                foreach (var s in sheets)
+                {
+                    sheetsElement.Append(s);
+                }
+
+                RemapLocalNames(workbookPart, oldOrder, sheets);
+                InvalidateStructureChangeCaches(workbookPart,
+                    oldOrder.Select(s => s.Name!.Value!).ToArray(),
+                    sheets.Select(s => s.Name!.Value!).ToArray());
+                MarkFullRecalcOnLoad(workbookPart);
             }
 
-            RemapLocalNames(workbookPart, oldOrder, sheets);
-        }
-
-        workbookPart.Workbook.Save();
-        return sheets.Select(s => s.Name!.Value!).ToArray();
+            workbookPart.Workbook.Save();
+            return sheets.Select(s => s.Name!.Value!).ToArray();
+        });
     }
 
     public string[] CopySheet(string path, string sheet, string newName, int? position = null)
@@ -130,73 +319,109 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var workbookPart = doc.WorkbookPart!;
-        var sheetsElement = workbookPart.Workbook!.GetFirstChild<Sheets>()!;
-        var sheets = sheetsElement.Elements<Sheet>().ToList();
-        var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
-        if (sheets.Any(s => string.Equals(s.Name, newName, StringComparison.OrdinalIgnoreCase)))
+        return AtomicFile.Edit(full, tmp =>
         {
-            throw OfficeMcpException.InvalidData($"лист '{newName}' уже существует");
-        }
-
-        if (position is { } p && (p < 1 || p > sheets.Count + 1))
-        {
-            throw OfficeMcpException.InvalidData($"позиция должна быть от 1 до {sheets.Count + 1}");
-        }
-
-        var sourcePart = (WorksheetPart)workbookPart.GetPartById(sheets[index].Id!);
-        var newPart = workbookPart.AddNewPart<WorksheetPart>();
-        using (var source = sourcePart.GetStream(FileMode.Open, FileAccess.Read))
-        using (var destination = newPart.GetStream(FileMode.Create, FileAccess.Write))
-        {
-            source.CopyTo(destination);
-        }
-
-        // The cloned XML keeps r:id references to parts (drawings, hyperlinks, tables)
-        // that are not copied; strip those elements so the clone stays a valid package.
-        var clone = newPart.Worksheet!;
-        foreach (var element in clone.ChildElements.ToList())
-        {
-            if (element is Hyperlinks or Drawing or LegacyDrawing or LegacyDrawingHeaderFooter
-                or Picture or OleObjects or Controls or TableParts or WebPublishItems)
+            using var doc = OpenWrite(tmp);
+            var workbookPart = doc.WorkbookPart!;
+            var sheetsElement = workbookPart.Workbook!.GetFirstChild<Sheets>()!;
+            var sheets = sheetsElement.Elements<Sheet>().ToList();
+            var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
+            if (sheets.Any(s => string.Equals(s.Name, newName, StringComparison.OrdinalIgnoreCase)))
             {
-                element.Remove();
+                throw OfficeMcpException.InvalidData($"лист '{newName}' уже существует");
             }
-        }
 
-        clone.Save();
-
-        var copy = new Sheet
-        {
-            Id = workbookPart.GetIdOfPart(newPart),
-            SheetId = sheets.Select(s => s.SheetId?.Value ?? 0).DefaultIfEmpty(0u).Max() + 1,
-            Name = newName,
-        };
-
-        var insertAt = sheets.Count;
-        if (position is { } pos)
-        {
-            insertAt = pos - 1;
-            if (insertAt < sheets.Count)
+            if (position is { } p && (p < 1 || p > sheets.Count + 1))
             {
-                sheetsElement.InsertBefore(copy, sheets[insertAt]);
+                throw OfficeMcpException.InvalidData($"позиция должна быть от 1 до {sheets.Count + 1}");
+            }
+
+            if (workbookPart.GetPartById(sheets[index].Id!) is not WorksheetPart sourcePart)
+            {
+                throw OfficeMcpException.InvalidData($"лист '{sheets[index].Name!.Value}' не является рабочим листом (копирование сетки недоступно)");
+            }
+
+            var newPart = workbookPart.AddNewPart<WorksheetPart>();
+            using (var source = sourcePart.GetStream(FileMode.Open, FileAccess.Read))
+            using (var destination = newPart.GetStream(FileMode.Create, FileAccess.Write))
+            {
+                source.CopyTo(destination);
+            }
+
+            var clone = newPart.Worksheet!;
+            StripPartReferences(clone);
+            clone.Save();
+
+            var copy = new Sheet
+            {
+                Id = workbookPart.GetIdOfPart(newPart),
+                SheetId = sheets.Select(s => s.SheetId?.Value ?? 0).DefaultIfEmpty(0u).Max() + 1,
+                Name = newName,
+            };
+
+            var insertAt = sheets.Count;
+            if (position is { } pos)
+            {
+                insertAt = pos - 1;
+                if (insertAt < sheets.Count)
+                {
+                    sheetsElement.InsertBefore(copy, sheets[insertAt]);
+                }
+                else
+                {
+                    sheetsElement.Append(copy);
+                }
             }
             else
             {
                 sheetsElement.Append(copy);
             }
-        }
-        else
+
+            var newOrder = sheets.ToList();
+            newOrder.Insert(insertAt, copy);
+            RemapLocalNames(workbookPart, oldOrder: sheets, newOrder: newOrder);
+            // R17-02: the clone loses the source's local names; rebind-aware seeding drops the
+            // caches of clone formulas whose unqualified-name binding changed.
+            var changes = new WorkbookChanges
+            {
+                Structural = true,
+                CopySource = sheets[index].Name!.Value!,
+                CopyClone = newName,
+                OrderBefore = sheets.Select(s => s.Name!.Value!).ToList(),
+                OrderAfter = newOrder.Select(s => s.Name!.Value!).ToList(),
+            };
+            FinishChanges(doc, changes);
+            return newOrder.Select(s => s.Name!.Value!).ToArray();
+        });
+    }
+
+    private const string RelationshipsNamespace =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    /// <summary>R19-02: the clone is copied as an XML stream without the source's relationships, so
+    /// every r:id it keeps points at a part that does not exist. Drop the known containers wholesale
+    /// (their r:id sits on children), then any element still carrying a relationships attribute at
+    /// any depth — extension slices (slicers, timelines) nest theirs inside extLst.</summary>
+    private static void StripPartReferences(Worksheet clone)
+    {
+        foreach (var element in clone.ChildElements.ToList())
         {
-            sheetsElement.Append(copy);
+            if (element is Hyperlinks or Drawing or LegacyDrawing or LegacyDrawingHeaderFooter
+                or DrawingHeaderFooter or Picture or OleObjects or Controls or TableParts or WebPublishItems
+                or CustomProperties or CustomSheetViews)
+            {
+                element.Remove();
+            }
         }
 
-        var newOrder = sheets.ToList();
-        newOrder.Insert(insertAt, copy);
-        RemapLocalNames(workbookPart, oldOrder: sheets, newOrder: newOrder);
-        workbookPart.Workbook.Save();
-        return newOrder.Select(s => s.Name!.Value!).ToArray();
+        foreach (var element in clone.Descendants().ToList())
+        {
+            if (element.Parent is not null
+                && element.GetAttributes().Any(a => a.NamespaceUri == RelationshipsNamespace))
+            {
+                element.Remove();
+            }
+        }
     }
 
     public string InsertRows(string path, string sheet, int startRow, int count = 1)
@@ -236,34 +461,37 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var worksheet = worksheetPart.Worksheet!;
-        var merges = worksheet.GetFirstChild<MergeCells>();
-        if (merges is not null && merges.Elements<MergeCell>().Any(m => Overlaps(RangeRef.Parse(m.Reference!), bounds)))
+        return AtomicFile.Edit(full, tmp =>
         {
-            throw OfficeMcpException.InvalidData("диапазон пересекает существующее объединение ячеек");
-        }
-
-        // Excel keeps only the top-left value of a merged range.
-        var sheetData = worksheet.GetFirstChild<SheetData>();
-        if (sheetData is not null)
-        {
-            foreach (var cell in sheetData.Elements<Row>().SelectMany(r => r.Elements<Cell>()).ToList())
+            using var doc = OpenWrite(tmp);
+            var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var worksheet = worksheetPart.Worksheet!;
+            var merges = worksheet.GetFirstChild<MergeCells>();
+            if (merges is not null && merges.Elements<MergeCell>().Any(m => Overlaps(RangeRef.Parse(m.Reference!), bounds)))
             {
-                var reference = CellRef.Parse(cell.CellReference!.Value!);
-                if (Inside(bounds, reference) && reference != bounds.Start)
+                throw OfficeMcpException.InvalidData("диапазон пересекает существующее объединение ячеек");
+            }
+
+            // Excel keeps only the top-left value of a merged range.
+            var sheetData = worksheet.GetFirstChild<SheetData>();
+            if (sheetData is not null)
+            {
+                foreach (var cell in sheetData.Elements<Row>().SelectMany(r => r.Elements<Cell>()).ToList())
                 {
-                    cell.Remove();
+                    var reference = CellRef.Parse(cell.CellReference!.Value!);
+                    if (Inside(bounds, reference) && reference != bounds.Start)
+                    {
+                        cell.Remove();
+                    }
                 }
             }
-        }
 
-        merges = EnsureMergeCells(worksheet);
-        merges.Append(new MergeCell { Reference = bounds.Address });
-        merges.Count = (uint)merges.ChildElements.Count;
-        worksheet.Save();
-        return bounds.Address;
+            merges = EnsureMergeCells(worksheet);
+            merges.Append(new MergeCell { Reference = bounds.Address });
+            merges.Count = (uint)merges.ChildElements.Count;
+            worksheet.Save();
+            return bounds.Address;
+        });
     }
 
     public string[] UnmergeCells(string path, string sheet, string range)
@@ -272,35 +500,38 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var worksheet = worksheetPart.Worksheet!;
-        var merges = worksheet.GetFirstChild<MergeCells>();
-        var removed = new List<string>();
-        if (merges is not null)
+        return AtomicFile.Edit(full, tmp =>
         {
-            foreach (var merge in merges.Elements<MergeCell>().ToList())
+            using var doc = OpenWrite(tmp);
+            var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var worksheet = worksheetPart.Worksheet!;
+            var merges = worksheet.GetFirstChild<MergeCells>();
+            var removed = new List<string>();
+            if (merges is not null)
             {
-                if (Overlaps(RangeRef.Parse(merge.Reference!), bounds))
+                foreach (var merge in merges.Elements<MergeCell>().ToList())
                 {
-                    removed.Add(merge.Reference!);
-                    merge.Remove();
+                    if (Overlaps(RangeRef.Parse(merge.Reference!), bounds))
+                    {
+                        removed.Add(merge.Reference!);
+                        merge.Remove();
+                    }
                 }
+
+                if (merges.HasChildren)
+                {
+                    merges.Count = (uint)merges.ChildElements.Count;
+                }
+                else
+                {
+                    merges.Remove();
+                }
+
+                worksheet.Save();
             }
 
-            if (merges.HasChildren)
-            {
-                merges.Count = (uint)merges.ChildElements.Count;
-            }
-            else
-            {
-                merges.Remove();
-            }
-
-            worksheet.Save();
-        }
-
-        return removed.ToArray();
+            return removed.ToArray();
+        });
     }
 
     public string SetRows(string path, string sheet, int startRow, int count = 1, double? height = null, bool? hidden = null)
@@ -319,43 +550,46 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var worksheet = worksheetPart.Worksheet!;
-        var sheetData = worksheet.GetFirstChild<SheetData>() ?? worksheet.AppendChild(new SheetData());
-
-        for (var r = start; r <= end; r++)
+        return AtomicFile.Edit(full, tmp =>
         {
-            var rowIndex = (uint)r;
-            var row = sheetData.Elements<Row>().FirstOrDefault(x => x.RowIndex?.Value == rowIndex);
-            if (row is null)
+            using var doc = OpenWrite(tmp);
+            var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var worksheet = worksheetPart.Worksheet!;
+            var sheetData = worksheet.GetFirstChild<SheetData>() ?? worksheet.AppendChild(new SheetData());
+
+            for (var r = start; r <= end; r++)
             {
-                row = new Row { RowIndex = rowIndex };
-                var next = sheetData.Elements<Row>().FirstOrDefault(x => x.RowIndex?.Value > rowIndex);
-                if (next is null)
+                var rowIndex = (uint)r;
+                var row = sheetData.Elements<Row>().FirstOrDefault(x => x.RowIndex?.Value == rowIndex);
+                if (row is null)
                 {
-                    sheetData.Append(row);
+                    row = new Row { RowIndex = rowIndex };
+                    var next = sheetData.Elements<Row>().FirstOrDefault(x => x.RowIndex?.Value > rowIndex);
+                    if (next is null)
+                    {
+                        sheetData.Append(row);
+                    }
+                    else
+                    {
+                        sheetData.InsertBefore(row, next);
+                    }
                 }
-                else
+
+                if (height is { } h)
                 {
-                    sheetData.InsertBefore(row, next);
+                    row.Height = h;
+                    row.CustomHeight = true;
+                }
+
+                if (hidden is { } hide)
+                {
+                    row.Hidden = hide ? true : null;
                 }
             }
 
-            if (height is { } h)
-            {
-                row.Height = h;
-                row.CustomHeight = true;
-            }
-
-            if (hidden is { } hide)
-            {
-                row.Hidden = hide ? true : null;
-            }
-        }
-
-        worksheet.Save();
-        return $"{start}:{end}";
+            worksheet.Save();
+            return $"{start}:{end}";
+        });
     }
 
     public string SetColumns(string path, string sheet, string startColumn, int count = 1, double? width = null, bool? hidden = null)
@@ -374,64 +608,104 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var worksheet = worksheetPart.Worksheet!;
-        var columns = worksheet.GetFirstChild<Columns>();
-        if (columns is null)
+        return AtomicFile.Edit(full, tmp =>
         {
-            columns = new Columns();
-            var sheetData = worksheet.GetFirstChild<SheetData>() ?? worksheet.AppendChild(new SheetData());
-            worksheet.InsertBefore(columns, sheetData);
-        }
-
-        // Split existing definitions around the target band, then apply the new settings.
-        var pieces = new List<Column>();
-        foreach (var column in columns.Elements<Column>().ToList())
-        {
-            int min = (int)column.Min!.Value, max = (int)column.Max!.Value;
-            if (max < start || min > end)
+            using var doc = OpenWrite(tmp);
+            var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var worksheet = worksheetPart.Worksheet!;
+            var columns = worksheet.GetFirstChild<Columns>();
+            if (columns is null)
             {
-                pieces.Add((Column)column.CloneNode(true));
-                continue;
+                columns = new Columns();
+                var sheetData = worksheet.GetFirstChild<SheetData>() ?? worksheet.AppendChild(new SheetData());
+                worksheet.InsertBefore(columns, sheetData);
             }
 
-            if (min < start)
+            // Split existing definitions around the target band. The pieces inside the band keep the
+            // properties (width, style, outline, ...) of the definition they came from; only the requested
+            // width/hidden are overridden, so hiding a column never discards its width or style.
+            var pieces = new List<Column>();
+            var band = new List<Column>();
+            foreach (var column in columns.Elements<Column>().ToList())
             {
-                var left = (Column)column.CloneNode(true);
-                left.Max = (uint)(start - 1);
-                pieces.Add(left);
+                int min = (int)column.Min!.Value, max = (int)column.Max!.Value;
+                if (max < start || min > end)
+                {
+                    pieces.Add((Column)column.CloneNode(true));
+                    continue;
+                }
+
+                if (min < start)
+                {
+                    var left = (Column)column.CloneNode(true);
+                    left.Max = (uint)(start - 1);
+                    pieces.Add(left);
+                }
+
+                if (max > end)
+                {
+                    var right = (Column)column.CloneNode(true);
+                    right.Min = (uint)(end + 1);
+                    pieces.Add(right);
+                }
+
+                var middle = (Column)column.CloneNode(true);
+                middle.Min = (uint)Math.Max(min, start);
+                middle.Max = (uint)Math.Min(max, end);
+                band.Add(middle);
             }
 
-            if (max > end)
+            // Fill any gaps inside the band that no existing definition covered.
+            band.Sort((a, b) => a.Min!.Value.CompareTo(b.Min!.Value));
+            var cursor = start;
+            foreach (var piece in band)
             {
-                var right = (Column)column.CloneNode(true);
-                right.Min = (uint)(end + 1);
-                pieces.Add(right);
+                if ((int)piece.Min!.Value > cursor)
+                {
+                    pieces.Add(new Column { Min = (uint)cursor, Max = (uint)(piece.Min.Value - 1) });
+                }
+
+                if (width is { } w)
+                {
+                    piece.Width = w;
+                    piece.CustomWidth = true;
+                }
+
+                if (hidden is { } hide)
+                {
+                    piece.Hidden = hide ? true : null;
+                }
+
+                pieces.Add(piece);
+                cursor = (int)piece.Max!.Value + 1;
             }
-        }
 
-        var target = new Column { Min = (uint)start, Max = (uint)end };
-        if (width is { } w)
-        {
-            target.Width = w;
-            target.CustomWidth = true;
-        }
+            if (cursor <= end)
+            {
+                var tail = new Column { Min = (uint)cursor, Max = (uint)end };
+                if (width is { } w)
+                {
+                    tail.Width = w;
+                    tail.CustomWidth = true;
+                }
 
-        if (hidden is { } hide)
-        {
-            target.Hidden = hide ? true : null;
-        }
+                if (hidden is { } hide)
+                {
+                    tail.Hidden = hide ? true : null;
+                }
 
-        pieces.Add(target);
-        columns.RemoveAllChildren();
-        foreach (var piece in pieces.OrderBy(c => c.Min!.Value))
-        {
-            columns.Append(piece);
-        }
+                pieces.Add(tail);
+            }
 
-        worksheet.Save();
-        return $"{CellRef.ColumnName(start)}:{CellRef.ColumnName(end)}";
+            columns.RemoveAllChildren();
+            foreach (var piece in pieces.OrderBy(c => c.Min!.Value))
+            {
+                columns.Append(piece);
+            }
+
+            worksheet.Save();
+            return $"{CellRef.ColumnName(start)}:{CellRef.ColumnName(end)}";
+        });
     }
 
     public SheetVisibilityResult SetSheetVisibility(string path, string sheet, bool visible)
@@ -439,39 +713,35 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var workbookPart = doc.WorkbookPart!;
-        var sheets = workbookPart.Workbook!.Descendants<Sheet>().ToList();
-        var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
-        var target = sheets[index];
-        if (!visible)
+        return AtomicFile.Edit(full, tmp =>
         {
-            var visibleCount = sheets.Count(s => (s.State?.Value ?? SheetStateValues.Visible) == SheetStateValues.Visible);
-            if (visibleCount <= 1 && (target.State?.Value ?? SheetStateValues.Visible) == SheetStateValues.Visible)
+            using var doc = OpenWrite(tmp);
+            var workbookPart = doc.WorkbookPart!;
+            var sheets = workbookPart.Workbook!.Descendants<Sheet>().ToList();
+            var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
+            var target = sheets[index];
+            if (!visible)
             {
-                throw OfficeMcpException.InvalidData("нельзя скрыть последний видимый лист книги");
+                var visibleCount = sheets.Count(s => (s.State?.Value ?? SheetStateValues.Visible) == SheetStateValues.Visible);
+                if (visibleCount <= 1 && (target.State?.Value ?? SheetStateValues.Visible) == SheetStateValues.Visible)
+                {
+                    throw OfficeMcpException.InvalidData("нельзя скрыть последний видимый лист книги");
+                }
+
+                target.State = SheetStateValues.Hidden;
+            }
+            else
+            {
+                target.State = null;
             }
 
-            target.State = SheetStateValues.Hidden;
-        }
-        else
-        {
-            target.State = null;
-        }
-
-        workbookPart.Workbook.Save();
-        return new SheetVisibilityResult(sheet, visible);
+            workbookPart.Workbook.Save();
+            return new SheetVisibilityResult(sheet, visible);
+        });
     }
 
-    private static (int Start, int End) ValidateBand(int start, int count, int max)
-    {
-        if (start < 1 || count < 1 || start + count - 1 > max)
-        {
-            throw OfficeMcpException.InvalidData($"диапазон структурной операции выходит за пределы листа (start={start}, count={count})");
-        }
-
-        return (start, start + count - 1);
-    }
+    private static (int Start, int End) ValidateBand(int start, int count, int max) =>
+        ExcelRangeLimits.Band(start, count, max);
 
     private static int FindSheetIndex(List<Sheet> sheets, string name, string workbookLabel)
     {
@@ -527,33 +797,39 @@ public sealed partial class OpenXmlWorkbookService
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
 
-        using var doc = OpenWrite(full);
-        var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
-        var worksheet = worksheetPart.Worksheet!;
-        var sheetData = worksheet.GetFirstChild<SheetData>();
-
-        if (insert && sheetData is not null)
+        return AtomicFile.Edit(full, tmp =>
         {
-            var used = ComputeUsedRange(sheetData);
-            var maxUsed = rows ? used?.End.Row ?? 0 : used?.End.Column ?? 0;
-            var limit = rows ? CellRef.MaxRow : CellRef.MaxColumn;
-            if (maxUsed + count > limit)
+            using var doc = OpenWrite(tmp);
+            var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            var worksheet = worksheetPart.Worksheet!;
+            var sheetData = worksheet.GetFirstChild<SheetData>();
+
+            if (insert && sheetData is not null)
             {
-                throw OfficeMcpException.InvalidData("вставка выходит за пределы листа Excel");
+                var used = ComputeUsedRange(sheetData);
+                var maxUsed = rows ? used?.End.Row ?? 0 : used?.End.Column ?? 0;
+                var limit = rows ? CellRef.MaxRow : CellRef.MaxColumn;
+                if (maxUsed + count > limit)
+                {
+                    throw OfficeMcpException.InvalidData("вставка выходит за пределы листа Excel");
+                }
             }
-        }
 
-        ShiftCells(sheetData, rows, insert, start, count);
-        ShiftMerges(worksheet, rows, insert, start, count);
-        if (!rows)
-        {
-            ShiftColumnDefinitions(worksheet, insert, start, count);
-        }
+            CheckBandEdit(worksheetPart, rows, insert, start, count);
 
-        MarkFullRecalcOnLoad(doc.WorkbookPart!);
-        doc.WorkbookPart!.Workbook!.Save();
-        worksheet.Save();
-        return result;
+            ShiftCells(sheetData, rows, insert, start, count);
+            ShiftMerges(worksheet, rows, insert, start, count);
+            if (!rows)
+            {
+                ShiftColumnDefinitions(worksheet, insert, start, count);
+            }
+
+            ApplyBandEdit(worksheetPart, rows, insert, start, count);
+
+            worksheet.Save();
+            FinishChanges(doc, new WorkbookChanges { Structural = true });
+            return result;
+        });
     }
 
     private static void ShiftCells(SheetData? sheetData, bool rows, bool insert, int start, int count)
@@ -744,11 +1020,28 @@ public sealed partial class OpenXmlWorkbookService
             ? name
             : "'" + name.Replace("'", "''") + "'";
 
+    private static bool RewriteFormulas(IEnumerable<OpenXmlLeafTextElement> formulas, string oldName, string newName, bool deleted = false)
+    {
+        var changed = false;
+        foreach (var formula in formulas)
+        {
+            var rewritten = RewriteSheetRefs(formula.Text, oldName, newName, deleted);
+            if (rewritten != formula.Text)
+            {
+                formula.Text = rewritten;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     /// <summary>
-    /// Rewrites 'OldName!' / OldName! tokens (outside string literals and quoted names)
-    /// to the new sheet name; quoted names with embedded '' escapes are handled.
+    /// Rewrites sheet references OldName! / 'Old Name'! to the new sheet name, including both
+    /// boundaries of 3D ranges (Jan:Mar!A1, 'Jan Feb':'Mar Apr'!A1, 'Jan Feb:Mar Apr'!A1).
+    /// String literals, external-book references and unrelated tokens are copied verbatim.
+    /// When <paramref name="deleted"/> is true, matching references collapse to #REF! instead.
     /// </summary>
-    private static string RewriteSheetRefs(string text, string oldName, string newName)
+    private static string RewriteSheetRefs(string text, string oldName, string newName, bool deleted = false)
     {
         if (string.IsNullOrEmpty(text) ||
             (!text.Contains(oldName, StringComparison.OrdinalIgnoreCase) &&
@@ -756,6 +1049,8 @@ public sealed partial class OpenXmlWorkbookService
         {
             return text;
         }
+
+        bool Matches(string name) => string.Equals(name, oldName, StringComparison.OrdinalIgnoreCase);
 
         var result = new StringBuilder(text.Length);
         var i = 0;
@@ -787,63 +1082,143 @@ public sealed partial class OpenXmlWorkbookService
                 continue;
             }
 
-            if (ch == '\'')
+            if (ch == '[')
             {
-                var j = i + 1;
-                var name = new StringBuilder();
+                // A bracketed region is either an external-book prefix ([1]Jan!A1) or a structured
+                // table reference (Sales[[Data!A1]]). Copy it verbatim: a column name inside the
+                // brackets is not a sheet reference. Track nesting and apostrophe escapes (']' is
+                // an escaped ']' inside a column name). The external-book sheet name that follows
+                // a '[...]' prefix is still protected by the ']' guard below.
+                var depth = 0;
+                var j = i;
                 while (j < text.Length)
                 {
-                    if (text[j] == '\'')
+                    var c = text[j];
+                    if (c == '\'')
                     {
-                        if (j + 1 < text.Length && text[j + 1] == '\'')
-                        {
-                            name.Append('\'');
-                            j += 2;
-                            continue;
-                        }
+                        j += 2;
+                        continue;
+                    }
 
+                    if (c == '[')
+                    {
+                        depth++;
+                    }
+                    else if (c == ']' && --depth == 0)
+                    {
+                        j++;
                         break;
                     }
 
-                    name.Append(text[j]);
                     j++;
                 }
 
-                if (j + 1 < text.Length && text[j] == '\'' && text[j + 1] == '!' &&
-                    string.Equals(name.ToString(), oldName, StringComparison.OrdinalIgnoreCase))
+                if (depth != 0)
                 {
-                    result.Append(QuoteSheetName(newName)).Append('!');
-                    i = j + 2;
-                }
-                else
-                {
-                    result.Append(text, i, Math.Min(j, text.Length - 1) - i + 1);
-                    i = j < text.Length ? j + 1 : text.Length;
+                    throw OfficeMcpException.InvalidData($"незакрытая скобочная ссылка в формуле: {text}");
                 }
 
+                result.Append(text, i, j - i);
+                i = j;
                 continue;
             }
 
-            if (char.IsLetterOrDigit(ch) || ch is '_' or '.' or '$')
+            if (ch == '\'' || char.IsLetterOrDigit(ch) || ch is '_' or '.' or '$')
             {
-                var j = i;
-                while (j < text.Length && (char.IsLetterOrDigit(text[j]) || text[j] is '_' or '.' or '$'))
+                // ']' right before the reference means an external-book prefix ([1]Jan:Mar!A1);
+                // '[' inside a quoted name means the same ('[1]Jan'!A1) - never rewrite those.
+                var externalRef = i > 0 && text[i - 1] == ']';
+                var pos = i;
+                if (!TryReadSheetName(text, ref pos, out var first))
                 {
-                    j++;
+                    result.Append(ch);
+                    i++;
+                    continue;
                 }
 
-                var token = text[i..j];
-                if (j < text.Length && text[j] == '!' && string.Equals(token, oldName, StringComparison.OrdinalIgnoreCase))
+                var firstEnd = pos;
+                string? second = null;
+                var secondStart = pos;
+                var secondEnd = pos;
+                if (pos < text.Length && text[pos] == ':')
                 {
-                    result.Append(QuoteSheetName(newName)).Append('!');
-                    i = j + 1;
+                    var p2 = pos + 1;
+                    secondStart = p2;
+                    if (TryReadSheetName(text, ref p2, out var secondName))
+                    {
+                        second = secondName;
+                        secondEnd = p2;
+                        pos = p2;
+                    }
+                }
+
+                if (pos >= text.Length || text[pos] != '!')
+                {
+                    // Not a sheet reference (plain token, cell range, ...): keep the name verbatim.
+                    result.Append(text, i, firstEnd - i);
+                    i = firstEnd;
+                    continue;
+                }
+
+                if (externalRef || first.Contains('['))
+                {
+                    result.Append(text, i, pos + 1 - i);
+                    i = pos + 1;
+                    continue;
+                }
+
+                if (second is null && first.Contains(':'))
+                {
+                    // Combined quoted 3D form 'Jan Feb:Mar Apr'! (sheet names cannot contain ':').
+                    var parts = first.Split(':', 2);
+                    if (Matches(parts[0]) || Matches(parts[1]))
+                    {
+                        if (deleted)
+                        {
+                            result.Append("#REF!");
+                            i = SkipCellReference(text, pos + 1);
+                            continue;
+                        }
+
+                        result.Append('\'')
+                            .Append((Matches(parts[0]) ? newName : parts[0]).Replace("'", "''"))
+                            .Append(':')
+                            .Append((Matches(parts[1]) ? newName : parts[1]).Replace("'", "''"))
+                            .Append("'!");
+                    }
+                    else
+                    {
+                        result.Append(text, i, pos + 1 - i);
+                    }
+
+                    i = pos + 1;
+                    continue;
+                }
+
+                if (Matches(first) || (second is not null && Matches(second)))
+                {
+                    if (deleted)
+                    {
+                        result.Append("#REF!");
+                        i = SkipCellReference(text, pos + 1);
+                        continue;
+                    }
+
+                    result.Append(Matches(first) ? QuoteSheetName(newName) : text[i..firstEnd]);
+                    if (second is not null)
+                    {
+                        result.Append(':')
+                            .Append(Matches(second) ? QuoteSheetName(newName) : text[secondStart..secondEnd]);
+                    }
+
+                    result.Append('!');
                 }
                 else
                 {
-                    result.Append(token);
-                    i = j;
+                    result.Append(text, i, pos + 1 - i);
                 }
 
+                i = pos + 1;
                 continue;
             }
 
@@ -852,5 +1227,77 @@ public sealed partial class OpenXmlWorkbookService
         }
 
         return result.ToString();
+    }
+
+    /// <summary>Skips the cell/range/name token that follows a sheet separator (A1, $A$1,
+    /// A1:B2, MyName) so a deleted-sheet reference collapses to a single #REF! — Excel rejects
+    /// a leftover '#REF!A1'.</summary>
+    private static int SkipCellReference(string text, int start)
+    {
+        var k = start;
+        while (k < text.Length && (char.IsLetterOrDigit(text[k]) || text[k] is '$' or ':' or '.' or '_'))
+        {
+            k++;
+        }
+
+        return k;
+    }
+
+    /// <summary>
+    /// Reads a quoted ('' escapes) or bare sheet name at pos; advances pos past it on success.
+    /// </summary>
+    private static bool TryReadSheetName(string text, ref int pos, out string name)
+    {
+        name = "";
+        if (pos >= text.Length)
+        {
+            return false;
+        }
+
+        if (text[pos] == '\'')
+        {
+            var sb = new StringBuilder();
+            var j = pos + 1;
+            while (j < text.Length)
+            {
+                if (text[j] == '\'')
+                {
+                    if (j + 1 < text.Length && text[j + 1] == '\'')
+                    {
+                        sb.Append('\'');
+                        j += 2;
+                        continue;
+                    }
+
+                    break;
+                }
+
+                sb.Append(text[j]);
+                j++;
+            }
+
+            if (j >= text.Length || text[j] != '\'')
+            {
+                return false;
+            }
+
+            name = sb.ToString();
+            pos = j + 1;
+            return true;
+        }
+
+        var start = pos;
+        while (pos < text.Length && (char.IsLetterOrDigit(text[pos]) || text[pos] is '_' or '.' or '$'))
+        {
+            pos++;
+        }
+
+        if (pos == start)
+        {
+            return false;
+        }
+
+        name = text[start..pos];
+        return true;
     }
 }

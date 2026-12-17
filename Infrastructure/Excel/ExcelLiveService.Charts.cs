@@ -1,6 +1,7 @@
 using System.Reflection;
 using Microsoft.Office.Core;
 using OfficeDotNetMCP.Infrastructure.Com;
+using OfficeDotNetMCP.Infrastructure.Io;
 using OfficeDotNetMCP.Infrastructure.Office;
 using ExcelInterop = Microsoft.Office.Interop.Excel;
 using ExcelRange = Microsoft.Office.Interop.Excel.Range;
@@ -168,11 +169,13 @@ public sealed partial class ExcelLiveService
                                 var chart = chartObject.Chart;
                                 try
                                 {
-                                    if (!chart.Export(full, fmt.ToUpperInvariant(), Missing.Value))
+                                    AtomicFile.CreateExport(full, tmp =>
                                     {
-                                        throw OfficeMcpException.InvalidData($"не удалось экспортировать диаграмму '{name}'");
-                                    }
-
+                                        if (!chart.Export(tmp, fmt.ToUpperInvariant(), Missing.Value))
+                                        {
+                                            throw OfficeMcpException.InvalidData($"не удалось экспортировать диаграмму '{name}'");
+                                        }
+                                    });
                                     return full;
                                 }
                                 finally
@@ -258,7 +261,7 @@ public sealed partial class ExcelLiveService
 
         if (name is not null)
         {
-            ExcelName.Validate(name);
+            ExcelName.ValidatePivot(name);
         }
 
         var aggregations = (values ?? []).Select(v => (v.Field, Function: ParseAggregation(v.Function))).ToArray();

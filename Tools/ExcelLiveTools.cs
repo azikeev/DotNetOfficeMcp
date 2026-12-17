@@ -17,6 +17,19 @@ public sealed partial class ExcelLiveTools(ExcelLiveService live)
     public Task<WorkbookInfo[]> ListWorkbooks(CancellationToken cancellationToken = default) =>
         live.ListWorkbooksAsync(cancellationToken);
 
+    [McpServerTool(Name = "excel_live_create_workbook", Idempotent = false)]
+    [Description("Create a NEW workbook in the real Excel application (visible to the user); launches Excel when needed. " +
+                 "With path, saves it to disk as .xlsx immediately (fails if the file already exists); without path " +
+                 "the workbook stays unsaved until excel_live_save is called with a path. " +
+                 "Each sheet may include seed data: rows of cells (number, string, boolean or null); " +
+                 "strings starting with '=' become formulas and recalculate immediately. " +
+                 "Returns name, full path and sheet names; use the name to address the workbook in other excel_live_* tools.")]
+    public Task<WorkbookInfo> CreateWorkbook(
+        [Description("Optional .xlsx path to save the new workbook to (must not exist)")] string? path = null,
+        [Description("Sheets to create; defaults to a single empty 'Sheet1'")] SheetSeed[]? sheets = null,
+        CancellationToken cancellationToken = default) =>
+        live.CreateWorkbookAsync(path, sheets, cancellationToken);
+
     [McpServerTool(Name = "excel_live_open_workbook", Idempotent = true)]
     [Description("Open an .xlsx file from disk in the real Excel application (visible to the user), " +
                  "or return it if already open. Launches Excel when needed. Requires installed Excel.")]
@@ -27,7 +40,9 @@ public sealed partial class ExcelLiveTools(ExcelLiveService live)
 
     [McpServerTool(Name = "excel_live_read_range", ReadOnly = true, Idempotent = true)]
     [Description("Read live cell values and formulas from a workbook open in Excel. Values reflect the current " +
-                 "recalculated state. Range uses A1 notation ('A1', 'B2:D10'); omit to read the used range.")]
+                 "recalculated state. formula is reported only for cells that really contain a formula; " +
+                 "literal text starting with '=' is returned as a value with formula=null. " +
+                 "Range uses A1 notation ('A1', 'B2:D10'); omit to read the used range.")]
     public Task<RangeData> ReadRange(
         [Description("Open workbook name (e.g. 'Book1.xlsx') or full path")] string workbook,
         [Description("Worksheet name")] string sheet,
@@ -53,17 +68,26 @@ public sealed partial class ExcelLiveTools(ExcelLiveService live)
     }
 
     [McpServerTool(Name = "excel_live_save", Idempotent = true)]
-    [Description("Save a workbook open in Excel to its file on disk.")]
+    [Description("Save a workbook open in Excel to its file on disk. With path, saves the workbook to a new .xlsx " +
+                 "file (save-as; the target must not exist) — required for workbooks that were never saved.")]
     public async Task<object> Save(
         [Description("Open workbook name or full path")] string workbook,
+        [Description("Optional new .xlsx path to save to (save-as; must not exist)")] string? path = null,
         CancellationToken cancellationToken = default)
     {
-        await live.SaveAsync(workbook, cancellationToken);
-        return new { workbook, saved = true };
+        await live.SaveAsync(workbook, path, cancellationToken);
+        if (path is null)
+        {
+            return new { workbook, saved = true };
+        }
+
+        return new { workbook, saved = true, path };
     }
 
     [McpServerTool(Name = "excel_live_close_workbook", Destructive = true, Idempotent = false)]
-    [Description("Close a workbook in Excel. Unsaved changes are discarded unless saveChanges is true.")]
+    [Description("Close a workbook in Excel. Unsaved changes are discarded unless saveChanges is true. " +
+                 "Closing the last open workbook also quits Excel when the server launched it; " +
+                 "an Excel instance the user opened themselves is left running.")]
     public async Task<object> CloseWorkbook(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Save changes before closing (default false)")] bool saveChanges = false,

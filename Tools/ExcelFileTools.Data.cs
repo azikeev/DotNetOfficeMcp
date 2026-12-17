@@ -9,8 +9,9 @@ public sealed partial class ExcelFileTools
 {
     [McpServerTool(Name = "excel_file_find", ReadOnly = true, Idempotent = true)]
     [Description("Find cells containing text in an .xlsx file on disk. lookIn='values' searches cached values " +
-                 "(formula results), 'formulas' searches formula text and constants. Returns matching cells " +
-                 "(sheet, address, value, formula); truncated=true when capped at 1000.")]
+                 "(formula results), 'formulas' searches formula text and constants. The query is matched literally: " +
+                 "*, ? and ~ are not wildcards. Returns matching cells (sheet, address, value, formula); " +
+                 "truncated=true when capped at 1000.")]
     public FindResult Find(
         [Description("Path of the .xlsx file")] string path,
         [Description("Text to find (substring unless matchEntireCell)")] string query,
@@ -22,8 +23,10 @@ public sealed partial class ExcelFileTools
 
     [McpServerTool(Name = "excel_file_replace", Destructive = true, Idempotent = false)]
     [Description("Find and replace text in an .xlsx file on disk. lookIn='formulas' (default) edits formula text " +
-                 "and constants; 'values' matches cached values and rewrites matched cells as constants. " +
-                 "Replacement starting with '=' becomes a formula. Returns the replaced count and cells.")]
+                 "and constants; 'values' matches cached values and rewrites matched cells as constants. find is " +
+                 "matched literally (*, ? and ~ are not wildcards). An explicit whole-cell replacement starting " +
+                 "with '=' becomes a formula; a partial edit of a text constant stays text. Returns the replaced " +
+                 "count and cells.")]
     public ReplaceResult Replace(
         [Description("Path of the .xlsx file")] string path,
         [Description("Text to find")] string find,

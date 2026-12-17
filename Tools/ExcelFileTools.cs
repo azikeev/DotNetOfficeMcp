@@ -20,8 +20,8 @@ public sealed partial class ExcelFileTools(OpenXmlWorkbookService workbooks)
         [Description("Path of the .xlsx file to create")] string path,
         [Description("Sheets to create; defaults to a single empty 'Sheet1'")] SheetSeed[]? sheets = null)
     {
-        var full = workbooks.CreateWorkbook(path, sheets);
-        return new { path = full, sheets = workbooks.ListSheets(full) };
+        var result = workbooks.CreateWorkbookWithSheets(path, sheets);
+        return new { path = result.Path, sheets = result.Sheets };
     }
 
     [McpServerTool(Name = "excel_file_list_sheets", ReadOnly = true, Idempotent = true)]
@@ -31,14 +31,16 @@ public sealed partial class ExcelFileTools(OpenXmlWorkbookService workbooks)
         workbooks.ListSheets(path);
 
     [McpServerTool(Name = "excel_file_add_sheet", Idempotent = false)]
-    [Description("Add a new worksheet to an .xlsx file on disk. Fails if the file is locked by Excel (use excel_live_* instead).")]
+    [Description("Add a new worksheet to an .xlsx file on disk. Fails if the file is locked by Excel (use excel_live_* instead). " +
+                 "Cached results of structure-dependent formulas (SHEET/SHEETS, 3D ranges whose sheet sequence changed) " +
+                 "are cleared; the workbook is marked for full recalculation when opened in Excel.")]
     public object AddSheet(
         [Description("Path of the .xlsx file")] string path,
         [Description("New sheet name (1-31 chars, no []:*?/\\)")] string name,
         [Description("1-based position among sheets; appends to the end when omitted")] int? position = null)
     {
-        workbooks.AddSheet(path, name, position);
-        return new { path, sheets = workbooks.ListSheets(path) };
+        var result = workbooks.AddSheetWithSheets(path, name, position);
+        return new { path, sheets = result.Sheets };
     }
 
     [McpServerTool(Name = "excel_file_read_range", ReadOnly = true, Idempotent = true)]

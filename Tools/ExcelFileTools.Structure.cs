@@ -23,12 +23,14 @@ public sealed partial class ExcelFileTools
         [Description("Current worksheet name")] string sheet,
         [Description("New name (1-31 chars, no []:*?/\\)")] string newName)
     {
-        workbooks.RenameSheet(path, sheet, newName);
-        return new { path, sheet = newName, sheets = workbooks.ListSheets(path) };
+        var result = workbooks.RenameSheetWithSheets(path, sheet, newName);
+        return new { path, sheet = newName, sheets = result.Sheets };
     }
 
     [McpServerTool(Name = "excel_file_move_sheet", Idempotent = true)]
-    [Description("Move a worksheet to a new 1-based position in an .xlsx file on disk.")]
+    [Description("Move a worksheet to a new 1-based position in an .xlsx file on disk. Moving to the current position is a no-op. " +
+                 "Cached results of structure-dependent formulas (SHEET/SHEETS, 3D ranges whose sheet sequence changed) " +
+                 "are cleared; the workbook is marked for full recalculation when opened in Excel.")]
     public string[] MoveSheet(
         [Description("Path of the .xlsx file")] string path,
         [Description("Worksheet to move")] string sheet,
@@ -37,7 +39,9 @@ public sealed partial class ExcelFileTools
 
     [McpServerTool(Name = "excel_file_copy_sheet", Idempotent = false)]
     [Description("Copy a worksheet within an .xlsx file on disk under a new name. Copies values, formulas, " +
-                 "formats and merges; drawings/hyperlinks/tables and sheet-scoped names are NOT copied.")]
+                 "formats and merges; drawings/hyperlinks/tables and sheet-scoped names are NOT copied. " +
+                 "Cached results of structure-dependent formulas (SHEET/SHEETS, 3D ranges whose sheet sequence changed) " +
+                 "are cleared in the source and the copy; the workbook is marked for full recalculation when opened in Excel.")]
     public string[] CopySheet(
         [Description("Path of the .xlsx file")] string path,
         [Description("Worksheet to copy")] string sheet,

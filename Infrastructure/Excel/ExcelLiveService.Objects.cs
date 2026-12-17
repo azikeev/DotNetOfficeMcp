@@ -133,6 +133,7 @@ public sealed partial class ExcelLiveService
             ExcelInterop.ListRows? rows = null;
             ExcelInterop.ListRow? row = null;
             ExcelRange? rowRange = null;
+            var mutated = false;
             try
             {
                 (ws, lo) = FindLiveTable(wb, table);
@@ -142,21 +143,23 @@ public sealed partial class ExcelLiveService
                     throw OfficeMcpException.InvalidData($"ожидается {columns.Count} значений (по числу столбцов таблицы), получено {values.Length}");
                 }
 
+                // Convert/validate every value before rows.Add so a bad value kind never leaves a stray row.
+                var grid = values is not null ? JsonCell.ToGrid([values]) : null;
+
                 rows = lo.ListRows;
                 row = rows.Add(Missing.Value);
-                if (values is not null)
+                mutated = true;
+                if (grid is not null)
                 {
-                    var grid = new object?[1, values.Length];
-                    for (var c = 0; c < values.Length; c++)
-                    {
-                        grid[0, c] = JsonCell.ToClr(values[c]);
-                    }
-
                     rowRange = row.Range;
                     rowRange.Value2 = grid;
                 }
 
                 return DescribeLiveTable(ws.Name, lo);
+            }
+            catch (Exception ex) when (mutated && ex is not OfficeMcpException)
+            {
+                throw UncertainMutation("добавление строки таблицы", ex);
             }
             finally
             {

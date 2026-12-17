@@ -7,6 +7,15 @@ namespace OfficeDotNetMCP.Tools;
 /// <summary>Live-mode structure tools (stage 3.2): sheets, rows/columns, merges, sizes, visibility, freeze panes.</summary>
 public sealed partial class ExcelLiveTools
 {
+    [McpServerTool(Name = "excel_live_add_sheet", Idempotent = false)]
+    [Description("Add a new empty worksheet to a workbook open in Excel. Optionally place it at a 1-based position.")]
+    public Task<string[]> AddSheet(
+        [Description("Open workbook name or full path")] string workbook,
+        [Description("New sheet name (1-31 chars, no []:*?/\\, must be unique)")] string name,
+        [Description("1-based position among sheets; appends to the end when omitted")] int? position = null,
+        CancellationToken cancellationToken = default) =>
+        live.AddSheetAsync(workbook, name, position, cancellationToken);
+
     [McpServerTool(Name = "excel_live_delete_sheet", Destructive = true, Idempotent = true)]
     [Description("Delete a worksheet from a workbook open in Excel (no confirmation dialog). " +
                  "Fails when it is the last sheet. Excel adjusts formulas referencing it to #REF!.")]

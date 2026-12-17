@@ -9,8 +9,9 @@ public sealed partial class ExcelLiveTools
 {
     [McpServerTool(Name = "excel_live_find", ReadOnly = true, Idempotent = true)]
     [Description("Find cells containing text in a workbook open in Excel. lookIn='values' searches displayed values, " +
-                 "'formulas' searches formula text and constants. Returns matching cells (sheet, address, value, formula); " +
-                 "truncated=true when capped at 1000.")]
+                 "'formulas' searches formula text and constants. The query is matched literally: *, ? and ~ are " +
+                 "not wildcards. Returns matching cells (sheet, address, value, formula) in row order; formula is " +
+                 "reported only for cells that really contain a formula; truncated=true when capped at 1000.")]
     public Task<FindResult> Find(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Text to find (substring unless matchEntireCell)")] string query,
@@ -23,8 +24,10 @@ public sealed partial class ExcelLiveTools
 
     [McpServerTool(Name = "excel_live_replace", Destructive = true, Idempotent = false)]
     [Description("Find and replace text in a workbook open in Excel. lookIn='formulas' (default) edits formula text and " +
-                 "constants; 'values' matches displayed values and rewrites matched cells as constants. Replacement " +
-                 "starting with '=' becomes a formula. Returns the replaced count and cells.")]
+                 "constants; 'values' matches displayed values and rewrites matched cells as constants. find is " +
+                 "matched literally (*, ? and ~ are not wildcards). An explicit whole-cell replacement starting " +
+                 "with '=' becomes a formula; a partial edit of a text constant stays text. Returns the replaced " +
+                 "count and cells.")]
     public Task<ReplaceResult> Replace(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Text to find")] string find,
@@ -87,9 +90,9 @@ public sealed partial class ExcelLiveTools
         new { sorted = await live.SortAsync(workbook, sheet, range, keys, hasHeader, cancellationToken) };
 
     [McpServerTool(Name = "excel_live_filter", Destructive = true, Idempotent = false)]
-    [Description("Apply or clear an AutoFilter on a range in a workbook open in Excel. Provide column+criteria1 to filter " +
-                 "(criteria1 like '>5', 'apple', '*text*'; optional criteria2 with op='and'/'or'). Omit criteria to just " +
-                 "show dropdowns; clear=true removes the filter. Returns {autoFilter, filtered, range}.")]
+    [Description("Apply or clear an AutoFilter on a range or table (ListObject) in a workbook open in Excel. Provide column+criteria1 to filter " +
+                 "(criteria1 like '>5', 'apple', '*text*'; optional criteria2 with op='and'/'or'). Omit criteria to " +
+                 "report the current status; clear=true removes the filter (for a table, only the table matching the range). Returns {autoFilter, filtered, range}.")]
     public Task<FilterResult> Filter(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Worksheet")] string sheet,
