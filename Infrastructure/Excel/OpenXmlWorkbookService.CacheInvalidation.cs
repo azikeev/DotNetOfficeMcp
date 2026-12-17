@@ -418,31 +418,57 @@ public sealed partial class OpenXmlWorkbookService
                 return;
             }
 
-            for (var row = array.Start.Row; row <= array.End.Row; row++)
+            // R20-11: walk existing cells and recorded consumers inside the array, never the whole
+            // rectangle — a sparse million-row array costs its few real cells, not a million addresses.
+            foreach (var (key, output) in cellsBySheet)
             {
-                for (var column = array.Start.Column; column <= array.End.Column; column++)
+                if (key.Sheet != master.Sheet || !CellRef.TryParse(key.Address, out var pos) || !Inside(array, pos))
                 {
-                    var address = new CellRef(row, column).Address;
-                    var key = (master.Sheet, address);
-                    if (cellsBySheet.TryGetValue(key, out var output) &&
-                        !(output.CellFormula?.Text == "#REF!" &&
-                          output.DataType?.Value == CellValues.Error &&
-                          output.CellValue?.Text == "#REF!"))
-                    {
-                        if (output.CellValue is not null || output.DataType is not null)
-                        {
-                            output.CellValue = null;
-                            output.DataType = null;
-                            dirty.Add(partByWorksheet[output.Ancestors<Worksheet>().First()]);
-                        }
-                    }
+                    continue;
+                }
 
-                    EnqueueCellConsumers(master.Sheet, address, new CellRef(row, column));
-                    if (cellVertices.TryGetValue(key, out var outputVertex))
+                if (!(output.CellFormula?.Text == "#REF!" &&
+                      output.DataType?.Value == CellValues.Error &&
+                      output.CellValue?.Text == "#REF!"))
+                {
+                    if (output.CellValue is not null || output.DataType is not null)
                     {
-                        MarkStale(outputVertex);
+                        output.CellValue = null;
+                        output.DataType = null;
+                        dirty.Add(partByWorksheet[output.Ancestors<Worksheet>().First()]);
                     }
                 }
+
+                EnqueueCellConsumers(master.Sheet, key.Address, pos);
+                if (cellVertices.TryGetValue((master.Sheet, key.Address), out var outputVertex))
+                {
+                    MarkStale(outputVertex);
+                }
+            }
+
+            // Consumers of interior addresses that carry no cell still lose their cache.
+            foreach (var (key, consumers) in cellConsumers)
+            {
+                if (key.Sheet != master.Sheet || cellsBySheet.ContainsKey((master.Sheet, key.Addr)) ||
+                    !CellRef.TryParse(key.Addr, out var pos) || !Inside(array, pos))
+                {
+                    continue;
+                }
+
+                foreach (var v in consumers)
+                {
+                    MarkStale(v);
+                }
+            }
+
+            foreach (var (key, vertex) in cellVertices)
+            {
+                if (key.Sheet != master.Sheet || cellsBySheet.ContainsKey((master.Sheet, key.Addr)) || !Inside(array, vertex.Pos))
+                {
+                    continue;
+                }
+
+                MarkStale(vertex);
             }
 
             if (rangeConsumers.TryGetValue(master.Sheet, out var ranges))

@@ -275,6 +275,12 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                     // Positions are reported against the ORIGINAL paragraph text like File
                     // mode: undo the length changes of earlier replacements in this paragraph.
                     var shift = 0;
+                    // R20-10: report offsets in the same visible coordinates as ReadText. Snapshot the
+                    // paragraph bounds and its invisible marks (shapes + comment marks) once, before any
+                    // edit, in original coordinates; a match's visible offset skips the marks before it.
+                    var paraStartOriginal = baseline.Start;
+                    var invisible = InvisiblePositions(doc, paraStartOriginal, baseline.End)
+                        .Select(p => p - paraStartOriginal).ToList();
                     try
                     {
                         while (matches.Count < maxReplacements)
@@ -308,13 +314,17 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
 
                             var matchedLength = rng.End - rng.Start;
                             var matchStart = rng.Start;
-                            matches.Add(new ReplaceMatch(i + 1, matchStart - baseline.Start - shift));
+                            var raw = matchStart - paraStartOriginal - shift;
+                            var charStart = raw - invisible.Count(m => m < raw);
+                            matches.Add(new ReplaceMatch(i + 1, charStart));
                             var swallowed = SwallowedBookmarks(doc, matchStart, rng.End);
                             // Literal replacement: Find+Replace would morph the replacement's
                             // case to the found text ("Кот" -> "Пёс"); assigning Text does not.
                             rng.Text = replace;
-                            RestoreBookmarks(doc, swallowed, matchStart, matchedLength, replace.Length);
-                            shift += replace.Length - matchedLength;
+                            // Use the actual post-edit range length (Word may normalise the text).
+                            var newLength = rng.End - rng.Start;
+                            RestoreBookmarks(doc, swallowed, matchStart, matchedLength, newLength);
+                            shift += newLength - matchedLength;
                             if (matches.Count >= maxReplacements)
                             {
                                 break;
@@ -362,7 +372,9 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                 try
                 {
                     brng = bookmark.Range;
-                    if (brng.Start >= start && brng.End <= end)
+                    // R20-09: bookmark coordinates are story-relative; only main-text bookmarks belong
+                    // to the replaced range. A header bookmark with matching numbers must not be stolen.
+                    if (brng.StoryType == WdStoryType.wdMainTextStory && brng.Start >= start && brng.End <= end)
                     {
                         swallowed.Add(new SwallowedBookmark(bookmark.Name, brng.Start - start, brng.End - start));
                     }
@@ -1359,7 +1371,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
     /// by position. Reference marks need no handling here: Word already omits them from Range.Text.</summary>
     private static string VisibleText(WordDocument doc, WordRange rng)
     {
-        string raw = rng.Text;
+        string raw = rng.Text ?? "";
         var shapes = ShapePositions(doc, rng.Start, rng.End);
         if (shapes.Count == 0)
         {
@@ -1369,10 +1381,18 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         var drop = new HashSet<int>();
         foreach (var pos in shapes)
         {
+            // R20-10: a shape at the range start gives a zero-length prefix whose Text is null;
+            // its visible index is 0 without a COM call. Other prefixes guard against null too.
+            if (pos == rng.Start)
+            {
+                drop.Add(0);
+                continue;
+            }
+
             var prefix = doc.Range(rng.Start, pos);
             try
             {
-                drop.Add(prefix.Text.Length);
+                drop.Add(prefix.Text?.Length ?? 0);
             }
             finally
             {

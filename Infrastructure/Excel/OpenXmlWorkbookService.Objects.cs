@@ -46,6 +46,7 @@ public sealed partial class OpenXmlWorkbookService
                 }
             }
 
+            RangeRef? headerShiftBand = null;
             if (!hasHeader)
             {
                 if (bounds.End.Row >= CellRef.MaxRow)
@@ -54,6 +55,7 @@ public sealed partial class OpenXmlWorkbookService
                 }
 
                 CheckBandEdit(wsPart, rows: true, insert: true, start: bounds.Start.Row, count: 1);
+                headerShiftBand = AffectedBand(wsPart, rows: true, start: bounds.Start.Row, count: 1, insert: true);
                 ShiftCells(sheetData, rows: true, insert: true, start: bounds.Start.Row, count: 1);
                 ShiftMerges(worksheet, rows: true, insert: true, start: bounds.Start.Row, count: 1);
                 ApplyBandEdit(wsPart, rows: true, insert: true, start: bounds.Start.Row, count: 1);
@@ -69,9 +71,11 @@ public sealed partial class OpenXmlWorkbookService
 
             var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
             var headers = ReadTableHeaders(sheetData, sharedStrings, bounds, hasHeader);
+            var headerIndex = ArrayIndex.Build(wsPart);
             for (var c = 0; c < headers.Length; c++)
             {
                 var cellRef = new CellRef(bounds.Start.Row, bounds.Start.Column + c);
+                headerIndex.EnsureWritable(new RangeRef(cellRef, cellRef));
                 WriteTextPreservingStyle(sheetData, cellRef, headers[c]);
             }
 
@@ -109,6 +113,11 @@ public sealed partial class OpenXmlWorkbookService
             worksheet.Save();
             var changes = new WorkbookChanges();
             changes.AddRange(sheetLabel, bounds);
+            if (headerShiftBand is { } headerBand)
+            {
+                changes.AddRange(sheetLabel, headerBand);
+            }
+
             FinishChanges(doc, changes);
             return DescribeTable(sheetLabel, table);
         });
@@ -165,10 +174,12 @@ public sealed partial class OpenXmlWorkbookService
             }
 
             var newRowBounds = RangeRef.FromDimensions(new CellRef(targetRow, bounds.Start.Column), 1, columns.Length);
+            RangeRef? totalsShiftBand = null;
             if (hasTotals)
             {
                 // Make room above the totals row; the totals formula moves down intact and the table grows.
                 CheckBandEdit(wsPart, rows: true, insert: true, start: bounds.End.Row, count: 1, growingTable: definition);
+                totalsShiftBand = AffectedBand(wsPart, rows: true, start: bounds.End.Row, count: 1, insert: true);
                 ShiftCells(sheetData, rows: true, insert: true, start: bounds.End.Row, count: 1);
                 ShiftMerges(wsPart.Worksheet!, rows: true, insert: true, start: bounds.End.Row, count: 1);
                 ApplyBandEdit(wsPart, rows: true, insert: true, start: bounds.End.Row, count: 1, growingTable: definition);
@@ -206,6 +217,11 @@ public sealed partial class OpenXmlWorkbookService
             var sheetName = SheetNameOf(doc, wsPart);
             var changes = new WorkbookChanges();
             changes.AddRange(sheetName, newRowBounds);
+            if (totalsShiftBand is { } totalsBand)
+            {
+                changes.AddRange(sheetName, totalsBand);
+            }
+
             FinishChanges(doc, changes);
             return DescribeTable(sheetName, definition);
         });
@@ -447,6 +463,8 @@ public sealed partial class OpenXmlWorkbookService
             var textChanged = false;
             if (!string.IsNullOrEmpty(text))
             {
+                // R20-08: a caption (or the URL substituted into an empty cell) must not rebuild an array member.
+                EnsureArrayEditAllowed(wsPart, new RangeRef(cellRef, cellRef));
                 WriteTextPreservingStyle(sheetData, cellRef, text);
                 textChanged = true;
             }

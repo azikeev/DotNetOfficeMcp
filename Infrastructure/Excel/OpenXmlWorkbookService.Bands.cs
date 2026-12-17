@@ -26,6 +26,11 @@ public sealed partial class OpenXmlWorkbookService
         var end = start + count - 1;
         var worksheet = part.Worksheet!;
 
+        if (insert)
+        {
+            CheckSheetLimits(part, rows, start, count);
+        }
+
         foreach (var table in TablesOnSheet(part))
         {
             if (ReferenceEquals(table, growingTable))
@@ -87,7 +92,7 @@ public sealed partial class OpenXmlWorkbookService
             }
         }
 
-        foreach (var validation in worksheet.Elements<DataValidation>())
+        foreach (var validation in DataValidationRules(worksheet))
         {
             foreach (var range in (validation.SequenceOfReferences?.InnerText ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
@@ -107,11 +112,63 @@ public sealed partial class OpenXmlWorkbookService
             }
         }
 
+        // R20-05: a sheet autofilter carries relative column ids and sort conditions; a deletion that
+        // removes its header, a filtered column or a sorted column cannot be translated — refuse.
+        if (worksheet.GetFirstChild<AutoFilter>() is { } sheetFilter && sheetFilter.Reference?.Value is { } filterReference)
+        {
+            var filter = RangeRef.Parse(filterReference);
+            var (newStart, newEnd) = ShiftSpan(AxisStart(filter, rows), AxisEnd(filter, rows), insert, start, end, count);
+            var filterGone = !insert && (rows ? newEnd <= newStart : newEnd < newStart);
+            if (!insert && !filterGone)
+            {
+                if (rows && start <= filter.Start.Row && end >= filter.Start.Row)
+                {
+                    throw OfficeMcpException.InvalidData(
+                        "удаление затрагивает строку заголовков автофильтра; выполните операцию в Live-режиме");
+                }
+
+                if (!rows)
+                {
+                    foreach (var column in sheetFilter.Elements<FilterColumn>())
+                    {
+                        var absolute = filter.Start.Column + (int)(column.ColumnId?.Value ?? 0);
+                        if (absolute >= start && absolute <= end)
+                        {
+                            throw OfficeMcpException.InvalidData(
+                                "удаление затрагивает отфильтрованный столбец автофильтра; выполните операцию в Live-режиме");
+                        }
+                    }
+                }
+
+                if (worksheet.GetFirstChild<SortState>() is { } sortState)
+                {
+                    foreach (var condition in sortState.Elements<SortCondition>())
+                    {
+                        if (condition.Reference?.Value is not { } conditionReference)
+                        {
+                            continue;
+                        }
+
+                        var span = RangeRef.Parse(conditionReference);
+                        var cs = AxisStart(span, rows);
+                        var ce = AxisEnd(span, rows);
+                        var destroyed = rows ? cs >= start && ce <= end : cs <= end && ce >= start;
+                        if (destroyed)
+                        {
+                            throw OfficeMcpException.InvalidData(
+                                "удаление затрагивает диапазон сортировки автофильтра; выполните операцию в Live-режиме");
+                        }
+                    }
+                }
+            }
+        }
+
         if (worksheet.GetFirstChild<Drawing>() is not null || worksheet.GetFirstChild<LegacyDrawing>() is not null)
         {
-            var used = sheetData is null ? null : ComputeUsedRange(sheetData);
-            var lo = used is { } range ? rows ? range.Start.Row : range.Start.Column : int.MaxValue;
-            var hi = used is { } span ? rows ? span.End.Row : span.End.Column : 0;
+            // R20-06: hi is the last anchored position only — never the end of the data range. Any edit
+            // starting at or before it moves an object the shift cannot carry (anchors are not rewritten),
+            // including a deletion wholly before the object; an edit strictly after the last anchor is safe.
+            var hi = 0;
 
             // A note is recorded in the comments part and anchored by a VML shape, never in
             // sheetData, so a note on an empty cell is invisible to the used range.
@@ -123,23 +180,132 @@ public sealed partial class OpenXmlWorkbookService
                 }
 
                 var pos = CellRef.Parse(comment.Reference.Value!);
-                var axis = rows ? pos.Row : pos.Column;
-                lo = Math.Min(lo, axis);
-                hi = Math.Max(hi, axis);
+                hi = Math.Max(hi, rows ? pos.Row : pos.Column);
             }
 
-            // A drawing anchored on empty cells is invisible to the used range as well.
             if (DrawingAnchorBounds(part, rows) is { } anchors)
             {
-                lo = Math.Min(lo, anchors.Lo);
                 hi = Math.Max(hi, anchors.Hi);
             }
 
-            if (hi > 0 && (insert ? start <= hi : start <= hi && end >= lo))
+            if (hi > 0 && start <= hi)
             {
                 throw OfficeMcpException.InvalidData(
                     $"сдвиг {AxisNoun(rows)} пересекает якоря рисунков/примечаний; выполните операцию в Live-режиме");
             }
+        }
+    }
+
+    /// <summary>R20-07: insertion must not push any movable object past the sheet limit. Computes the new
+    /// end of every shifted/expanding object in long — values, formatting-only rows/cells, column
+    /// definitions, merges, tables (including the growing one), filters, hyperlinks, notes, formula-group
+    /// refs and validation/CF regions. ComputeUsedRange alone misses formatting-only objects.</summary>
+    private static void CheckSheetLimits(WorksheetPart part, bool rows, int start, int count)
+    {
+        var worksheet = part.Worksheet!;
+        var limit = rows ? CellRef.MaxRow : CellRef.MaxColumn;
+        long worst = 0;
+
+        void Consider(int oe)
+        {
+            worst = Math.Max(worst, oe >= start ? (long)oe + count : oe);
+        }
+
+        void ConsiderRef(string? reference)
+        {
+            if (string.IsNullOrEmpty(reference))
+            {
+                return;
+            }
+
+            Consider(AxisEnd(RangeRef.Parse(reference), rows));
+        }
+
+        void ConsiderRegions(string? sqref)
+        {
+            foreach (var region in (sqref ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                ConsiderRef(region);
+            }
+        }
+
+        var sheetData = worksheet.GetFirstChild<SheetData>();
+        if (sheetData is not null)
+        {
+            foreach (var row in sheetData.Elements<Row>())
+            {
+                if (rows && row.RowIndex is { } ri)
+                {
+                    Consider((int)ri.Value);
+                }
+
+                foreach (var cell in row.Elements<Cell>())
+                {
+                    if (cell.CellReference?.Value is { } cr && CellRef.TryParse(cr, out var pos))
+                    {
+                        Consider(rows ? pos.Row : pos.Column);
+                    }
+
+                    ConsiderRef(cell.CellFormula?.Reference?.Value);
+                }
+            }
+        }
+
+        if (!rows)
+        {
+            foreach (var column in worksheet.GetFirstChild<Columns>()?.Elements<Column>() ?? [])
+            {
+                Consider((int)(column.Max?.Value ?? column.Min?.Value ?? 0));
+            }
+        }
+
+        foreach (var merge in worksheet.GetFirstChild<MergeCells>()?.Elements<MergeCell>() ?? [])
+        {
+            ConsiderRef(merge.Reference?.Value);
+        }
+
+        foreach (var table in TablesOnSheet(part))
+        {
+            ConsiderRef(table.Reference?.Value);
+            ConsiderRef(table.GetFirstChild<AutoFilter>()?.Reference?.Value);
+        }
+
+        if (worksheet.GetFirstChild<AutoFilter>() is { } filter)
+        {
+            ConsiderRef(filter.Reference?.Value);
+            if (worksheet.GetFirstChild<SortState>() is { } sort)
+            {
+                ConsiderRef(sort.Reference?.Value);
+                foreach (var condition in sort.Elements<SortCondition>())
+                {
+                    ConsiderRef(condition.Reference?.Value);
+                }
+            }
+        }
+
+        foreach (var hyperlink in worksheet.GetFirstChild<Hyperlinks>()?.Elements<Hyperlink>() ?? [])
+        {
+            ConsiderRef(hyperlink.Reference?.Value);
+        }
+
+        foreach (var comment in part.WorksheetCommentsPart?.Comments?.GetFirstChild<CommentList>()?.Elements<Comment>() ?? [])
+        {
+            ConsiderRef(comment.Reference?.Value);
+        }
+
+        foreach (var validation in DataValidationRules(worksheet))
+        {
+            ConsiderRegions(validation.SequenceOfReferences?.InnerText);
+        }
+
+        foreach (var cf in worksheet.Elements<ConditionalFormatting>())
+        {
+            ConsiderRegions(cf.SequenceOfReferences?.InnerText);
+        }
+
+        if (worst > limit)
+        {
+            throw OfficeMcpException.InvalidData("вставка выходит за пределы листа Excel");
         }
     }
 
@@ -339,10 +505,189 @@ public sealed partial class OpenXmlWorkbookService
         ShiftHyperlinks(part, rows, insert, start, end, count);
         ShiftComments(part, rows, insert, start, end, count);
         ShiftFormulaGroupReferences(worksheet, rows, insert, start, end, count);
-        ShiftRangeList(worksheet.Elements<DataValidation>().ToList(), rows, insert, start, end, count,
+        ShiftRangeList(DataValidationRules(worksheet).ToList(), rows, insert, start, end, count,
             v => v.SequenceOfReferences?.InnerText, (v, s) => v.SequenceOfReferences = new ListValue<StringValue> { InnerText = s });
+        if (worksheet.GetFirstChild<DataValidations>() is { } validations)
+        {
+            // ShiftRangeList dropped rules whose every region was deleted; keep the container honest.
+            var remaining = validations.Elements<DataValidation>().Count();
+            if (remaining > 0)
+            {
+                validations.Count = (uint)remaining;
+            }
+            else
+            {
+                validations.Remove();
+            }
+        }
+
         ShiftRangeList(worksheet.Elements<ConditionalFormatting>().ToList(), rows, insert, start, end, count,
             c => c.SequenceOfReferences?.InnerText, (c, s) => c.SequenceOfReferences = new ListValue<StringValue> { InnerText = s });
+        ShiftSheetAutoFilter(part, rows, insert, start, end, count);
+    }
+
+    /// <summary>R20-05: SetDataValidation stores rules inside the DataValidations container, so both
+    /// the guard and the shifter must read them from there — direct worksheet children are always empty.</summary>
+    private static IEnumerable<DataValidation> DataValidationRules(Worksheet worksheet) =>
+        worksheet.GetFirstChild<DataValidations>()?.Elements<DataValidation>() ?? [];
+
+    /// <summary>R20-04: the full band of addresses a shift moves or deletes, computed before mutation so
+    /// FinishChanges clears every dependent cache — including direct references to cells that vanish.
+    /// Spans every column (row edit) or every row (column edit); null when nothing at/after start exists.</summary>
+    private static RangeRef? AffectedBand(WorksheetPart part, bool rows, int start, int count, bool insert)
+    {
+        var sheetData = part.Worksheet!.GetFirstChild<SheetData>();
+        if (sheetData is null)
+        {
+            return null;
+        }
+
+        var used = ComputeUsedRange(sheetData);
+        if (used is not { } u)
+        {
+            return null;
+        }
+
+        var oldEnd = rows ? u.End.Row : u.End.Column;
+        if (oldEnd < start)
+        {
+            return null;
+        }
+
+        var newEnd = insert ? oldEnd + count : oldEnd;
+        return rows
+            ? new RangeRef(new CellRef(start, 1), new CellRef(newEnd, CellRef.MaxColumn))
+            : new RangeRef(new CellRef(1, start), new CellRef(CellRef.MaxRow, newEnd));
+    }
+
+    /// <summary>Merge-style arithmetic on one axis: insertion inside expands, deletion inside shrinks.</summary>
+    private static (int NewStart, int NewEnd) ShiftSpan(int s, int e, bool insert, int start, int end, int count)
+    {
+        if (insert)
+        {
+            return (s >= start ? s + count : s, e >= start ? e + count : e);
+        }
+
+        return (s < start ? s : s > end ? s - count : start, e < start ? e : e > end ? e - count : start - 1);
+    }
+
+    /// <summary>R20-05: shifts the sheet autofilter, its relative FilterColumn ids, SortState/SortCondition
+    /// ranges and the local _xlnm._FilterDatabase name. A filter left without data rows (or without
+    /// columns) is removed together with its sort state and service name.</summary>
+    private static void ShiftSheetAutoFilter(WorksheetPart part, bool rows, bool insert, int start, int end, int count)
+    {
+        var worksheet = part.Worksheet!;
+        if (worksheet.GetFirstChild<AutoFilter>() is not { } filter || filter.Reference?.Value is not { } reference)
+        {
+            return;
+        }
+
+        var bounds = RangeRef.Parse(reference);
+        var (newStart, newEnd) = ShiftSpan(AxisStart(bounds, rows), AxisEnd(bounds, rows), insert, start, end, count);
+        if (rows ? newEnd <= newStart : newEnd < newStart)
+        {
+            filter.Remove();
+            worksheet.GetFirstChild<SortState>()?.Remove();
+            SetFilterDatabaseName(part, null);
+            return;
+        }
+
+        var shifted = rows
+            ? new RangeRef(new CellRef(newStart, bounds.Start.Column), new CellRef(newEnd, bounds.End.Column))
+            : new RangeRef(new CellRef(bounds.Start.Row, newStart), new CellRef(bounds.End.Row, newEnd));
+        filter.Reference = shifted.Address;
+
+        if (!rows)
+        {
+            // ColumnId is relative to the filter start: go through absolute column coordinates.
+            foreach (var column in filter.Elements<FilterColumn>())
+            {
+                if (column.ColumnId is null)
+                {
+                    continue;
+                }
+
+                var absolute = bounds.Start.Column + (int)column.ColumnId.Value;
+                var moved = insert ? (absolute >= start ? absolute + count : absolute)
+                    : absolute > end ? absolute - count : absolute;
+                column.ColumnId = (uint)(moved - newStart);
+            }
+        }
+
+        if (worksheet.GetFirstChild<SortState>() is { } sortState && sortState.Reference?.Value is { } sortReference)
+        {
+            var sortBounds = RangeRef.Parse(sortReference);
+            var (ss, se) = ShiftSpan(AxisStart(sortBounds, rows), AxisEnd(sortBounds, rows), insert, start, end, count);
+            if (se < ss)
+            {
+                sortState.Remove();
+            }
+            else
+            {
+                sortState.Reference = (rows
+                    ? new RangeRef(new CellRef(ss, sortBounds.Start.Column), new CellRef(se, sortBounds.End.Column))
+                    : new RangeRef(new CellRef(sortBounds.Start.Row, ss), new CellRef(sortBounds.End.Row, se))).Address;
+                foreach (var condition in sortState.Elements<SortCondition>().ToList())
+                {
+                    if (condition.Reference?.Value is not { } conditionReference)
+                    {
+                        continue;
+                    }
+
+                    var span = RangeRef.Parse(conditionReference);
+                    var (cs, ce) = ShiftSpan(AxisStart(span, rows), AxisEnd(span, rows), insert, start, end, count);
+                    if (ce < cs)
+                    {
+                        condition.Remove();
+                        continue;
+                    }
+
+                    condition.Reference = (rows
+                        ? new RangeRef(new CellRef(cs, span.Start.Column), new CellRef(ce, span.End.Column))
+                        : new RangeRef(new CellRef(span.Start.Row, cs), new CellRef(span.End.Row, ce))).Address;
+                }
+            }
+        }
+
+        SetFilterDatabaseName(part, shifted);
+    }
+
+    /// <summary>Updates or removes the local _xlnm._FilterDatabase name bound to this sheet.</summary>
+    private static void SetFilterDatabaseName(WorksheetPart part, RangeRef? bounds)
+    {
+        var doc = (SpreadsheetDocument)part.OpenXmlPackage;
+        var workbook = doc.WorkbookPart!.Workbook!;
+        var partId = doc.WorkbookPart!.GetIdOfPart(part);
+        var sheetIndex = workbook.Sheets!.Elements<Sheet>().ToList().FindIndex(s => s.Id?.Value == partId);
+        if (sheetIndex < 0 || workbook.GetFirstChild<DefinedNames>() is not { } names)
+        {
+            return;
+        }
+
+        var name = names.Elements<DefinedName>().FirstOrDefault(n =>
+            n.Name?.Value == "_xlnm._FilterDatabase" && n.LocalSheetId?.Value == (uint)sheetIndex);
+        if (name is null)
+        {
+            return;
+        }
+
+        if (bounds is not { } range)
+        {
+            name.Remove();
+            if (!names.HasChildren)
+            {
+                names.Remove();
+            }
+
+            return;
+        }
+
+        var label = SheetNameOf(doc, part);
+        var quoted = label.Contains(' ') ? $"'{label}'" : label;
+        var address = name.Text?.Contains('$') == true
+            ? $"${CellRef.ColumnName(range.Start.Column)}${range.Start.Row}:${CellRef.ColumnName(range.End.Column)}${range.End.Row}"
+            : range.Address;
+        name.Text = $"{quoted}!{address}";
     }
 
     private static void ShiftTableAxis(Table table, bool rows, int shift)

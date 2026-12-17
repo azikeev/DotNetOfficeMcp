@@ -95,6 +95,8 @@ public sealed partial class OpenXmlWorkbookService
                     continue;
                 }
 
+                // R20-08: one index per sheet, checked for every match before any cell is rebuilt.
+                var arrayIndex = ArrayIndex.Build(part);
                 foreach (var cell in sheetData.Elements<Row>().SelectMany(r => r.Elements<Cell>()).ToList())
                 {
                     if (cell.CellReference is null)
@@ -126,6 +128,8 @@ public sealed partial class OpenXmlWorkbookService
                             content = new LiteralText(literal);
                         }
                     }
+                    var cellPos = CellRef.Parse(cell.CellReference.Value!);
+                    arrayIndex.EnsureWritable(new RangeRef(cellPos, cellPos));
                     var style = cell.StyleIndex?.Value;
                     var replacementCell = BuildCell(cell.CellReference.Value!, content);
                     if (style is { } styleValue)
@@ -247,21 +251,49 @@ public sealed partial class OpenXmlWorkbookService
             // R17-03: a values copy of a legacy array output is refused when the master cache or the
             // selected cell cache is missing. Snapshot the affected source addresses before the copy
             // mutates anything (overlapping source/destination must read the original snapshot).
-            var staleArraySources = new HashSet<CellRef>();
-            if (pasteMode == "values")
+            var staleArraySources = pasteMode == "values"
+                ? StaleArraySources(sourcePart, sourceBounds)
+                : new HashSet<CellRef>();
+
+            // R20-08: a whole-group all/formulas copy transfers the array definition (formula + ref) to
+            // the destination without stale caches; a partial group or a transpose is refused up front.
+            var destMasters = new Dictionary<CellRef, (string Formula, string Ref)>();
+            var destOutputs = new HashSet<CellRef>();
+            if (pasteMode is "all" or "formulas")
             {
-                foreach (var (arrayRange, master) in ArrayMasters(sourcePart))
+                foreach (var group in ArrayIndex.Build(sourcePart).Intersecting(sourceBounds))
                 {
-                    var masterStale = master.CellValue is null;
-                    for (var rr = arrayRange.Start.Row; rr <= arrayRange.End.Row; rr++)
+                    var covered = sourceBounds.Start.Row <= group.Range.Start.Row && sourceBounds.Start.Column <= group.Range.Start.Column
+                        && sourceBounds.End.Row >= group.Range.End.Row && sourceBounds.End.Column >= group.Range.End.Column;
+                    if (!covered)
                     {
-                        for (var cc = arrayRange.Start.Column; cc <= arrayRange.End.Column; cc++)
+                        throw OfficeMcpException.InvalidData(
+                            $"копирование затрагивает часть массива {group.Range.Address}; скопируйте группу целиком или используйте live-режим");
+                    }
+
+                    if (transpose)
+                    {
+                        throw OfficeMcpException.InvalidData(
+                            $"поворот массива {group.Range.Address} не поддерживается в файловом режиме; используйте live-режим");
+                    }
+
+                    var dr = destStart.Row - sourceBounds.Start.Row;
+                    var dc = destStart.Column - sourceBounds.Start.Column;
+                    var destRange = new RangeRef(
+                        new CellRef(group.Range.Start.Row + dr, group.Range.Start.Column + dc),
+                        new CellRef(group.Range.End.Row + dr, group.Range.End.Column + dc));
+                    for (var rr = group.Range.Start.Row; rr <= group.Range.End.Row; rr++)
+                    {
+                        for (var cc = group.Range.Start.Column; cc <= group.Range.End.Column; cc++)
                         {
-                            var arrayAddr = new CellRef(rr, cc);
-                            sourceCells.TryGetValue(arrayAddr, out var output);
-                            if (masterStale || output?.CellValue is null)
+                            var destPos = new CellRef(rr + dr, cc + dc);
+                            if (rr == group.Master.Row && cc == group.Master.Column)
                             {
-                                staleArraySources.Add(arrayAddr);
+                                destMasters[destPos] = (group.Formula, destRange.Address);
+                            }
+                            else
+                            {
+                                destOutputs.Add(destPos);
                             }
                         }
                     }
@@ -312,6 +344,39 @@ public sealed partial class OpenXmlWorkbookService
                             $"ячейка {sourceRef.Address}: формула без собственного текста (участник общей формулы) — файловое копирование не может её разрешить; используйте live-копирование или скопируйте ведущую ячейку группы");
                     }
 
+                    var style = pasteMode == "all" ? srcStyle : destCell?.StyleIndex?.Value;
+
+                    // R20-08: the group master carries the array formula + translated ref, no cached result;
+                    // every other output is cleared so no stale value survives under the new array.
+                    if (destMasters.TryGetValue(destRef, out var master))
+                    {
+                        var masterCell = BuildCell(destRef.Address, "=" + master.Formula);
+                        masterCell.CellFormula!.FormulaType = CellFormulaValues.Array;
+                        masterCell.CellFormula.Reference = master.Ref;
+                        masterCell.CellValue = null;
+                        if (style is { } ms)
+                        {
+                            masterCell.StyleIndex = ms;
+                        }
+
+                        UpsertCell(destData, destRef, masterCell);
+                        dataWritten = true;
+                        continue;
+                    }
+
+                    if (destOutputs.Contains(destRef))
+                    {
+                        var outputCell = new Cell { CellReference = destRef.Address };
+                        if (style is { } os)
+                        {
+                            outputCell.StyleIndex = os;
+                        }
+
+                        UpsertCell(destData, destRef, outputCell);
+                        dataWritten = true;
+                        continue;
+                    }
+
                     var srcValue = src is null ? null : ReadValue(src, sharedStrings);
                     var srcFormula = src?.CellFormula is null ? null : "=" + src.CellFormula.Text;
                     object? literalValue = srcValue;
@@ -321,8 +386,6 @@ public sealed partial class OpenXmlWorkbookService
                     }
 
                     var content = pasteMode == "values" ? literalValue : srcFormula ?? literalValue;
-                    var style = pasteMode == "all" ? srcStyle : destCell?.StyleIndex?.Value;
-
                     var newCell = BuildCell(destRef.Address, content);
                     if (style is { } styleValue)
                     {

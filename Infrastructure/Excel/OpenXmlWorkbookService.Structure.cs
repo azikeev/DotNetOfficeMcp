@@ -804,18 +804,10 @@ public sealed partial class OpenXmlWorkbookService
             var worksheet = worksheetPart.Worksheet!;
             var sheetData = worksheet.GetFirstChild<SheetData>();
 
-            if (insert && sheetData is not null)
-            {
-                var used = ComputeUsedRange(sheetData);
-                var maxUsed = rows ? used?.End.Row ?? 0 : used?.End.Column ?? 0;
-                var limit = rows ? CellRef.MaxRow : CellRef.MaxColumn;
-                if (maxUsed + count > limit)
-                {
-                    throw OfficeMcpException.InvalidData("вставка выходит за пределы листа Excel");
-                }
-            }
-
+            // R20-07: the sheet-limit check lives in CheckBandEdit so every entry point shares it.
             CheckBandEdit(worksheetPart, rows, insert, start, count);
+            // R20-04: snapshot the shifted band before mutation so dependent caches are cleared.
+            var band = AffectedBand(worksheetPart, rows, start, count, insert);
 
             ShiftCells(sheetData, rows, insert, start, count);
             ShiftMerges(worksheet, rows, insert, start, count);
@@ -827,7 +819,13 @@ public sealed partial class OpenXmlWorkbookService
             ApplyBandEdit(worksheetPart, rows, insert, start, count);
 
             worksheet.Save();
-            FinishChanges(doc, new WorkbookChanges { Structural = true });
+            var changes = new WorkbookChanges { Structural = true };
+            if (band is { } affected)
+            {
+                changes.AddRange(sheet, affected);
+            }
+
+            FinishChanges(doc, changes);
             return result;
         });
     }
