@@ -273,7 +273,7 @@ public sealed partial class ExcelLiveService(ComDispatcher dispatcher, ExcelAppM
                 if (requested is null)
                 {
                     var used = ws.UsedRange;
-                    try { requested = RangeRef.Parse((string)used.Address[false, false]); }
+                    try { requested = RangeBounds(used); }
                     finally { ComRelease.Release(used); }
                 }
 
@@ -286,7 +286,7 @@ public sealed partial class ExcelLiveService(ComDispatcher dispatcher, ExcelAppM
                 // Literal text can start with '='; HasFormula is true/false for a uniform
                 // range and DBNull for a mixed one, where each '=' candidate is checked.
                 var hasFormula = rng.HasFormula;
-                var address = (string)rng.Address[false, false];
+                var address = page.Address;
 
                 var data = new CellData[rows][];
                 for (var r = 0; r < rows; r++)

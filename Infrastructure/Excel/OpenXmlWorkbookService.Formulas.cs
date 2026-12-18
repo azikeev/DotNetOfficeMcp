@@ -42,7 +42,8 @@ public sealed partial class OpenXmlWorkbookService
                 continue;
             }
 
-            foreach (var cell in sheetData.Elements<Row>().SelectMany(r => r.Elements<Cell>()))
+            ValidateCellAddresses(worksheetPart);
+            foreach (var cell in OrderedCells(sheetData))
             {
                 if (cell.CellFormula is null || cell.CellReference is null)
                 {
@@ -58,6 +59,25 @@ public sealed partial class OpenXmlWorkbookService
         }
 
         return result.Finish();
+    }
+
+    private static IEnumerable<Cell> OrderedCells(SheetData data)
+    {
+        int previous = 0;
+        foreach (var row in data.Elements<Row>())
+        {
+            // At most one row is buffered. Avoid sorting all matches before paging.
+            var cells = row.Elements<Cell>().Select(c => (Cell: c, Pos: CellRef.Parse(c.CellReference!.Value!)));
+            int current = 0;
+            foreach (var entry in cells.OrderBy(x => x.Pos.Column))
+            {
+                if (entry.Pos.Row <= previous || (current != 0 && current != entry.Pos.Row))
+                    throw OfficeMcpException.InvalidData($"Нарушен порядок строк у {entry.Pos.Address}. Восстановите книгу в Excel.");
+                current = entry.Pos.Row;
+                yield return entry.Cell;
+            }
+            if (current != 0) previous = current;
+        }
     }
 
     public NamedRange[] ListNames(string path)

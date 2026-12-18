@@ -420,7 +420,7 @@ public sealed partial class ExcelLiveService
             try
             {
                 ws = GetWorksheet(wb, sheet);
-                table = FindTable(ws, bounds, requireExact: clear || criteria1 is not null);
+                table = FindTable(ws, bounds, mutating: clear || criteria1 is not null);
                 if (clear)
                 {
                     if (table is not null)
@@ -440,6 +440,8 @@ public sealed partial class ExcelLiveService
                 if (criteria1 is not null)
                 {
                     rng = table is null ? ws.Range[bounds.Address] : table.Range;
+                    // Excel numbers filter fields from the left edge of the table.
+                    if (table is not null) field += bounds.Start.Column - rng.Column;
                     rng.AutoFilter(field, criteria1, operatorValue, criteria2 ?? Type.Missing);
                 }
 
@@ -509,14 +511,17 @@ public sealed partial class ExcelLiveService
             used = ws.UsedRange;
             // Find starts AFTER the After cell: anchoring it to the last cell makes the
             // search begin at the top-left, so addresses come in File-mode row order.
-            last = ws.Range[RangeRef.Parse((string)used.Address[false, false]).End.Address];
-            found = used.Find(literalQuery,
-                After: last,
+            last = ws.Range[RangeBounds(used).End.Address];
+            ExcelRange? FindFrom(object after) => used.Find(literalQuery,
+                After: after,
                 LookIn: inFormulas ? ExcelInterop.XlFindLookIn.xlFormulas : ExcelInterop.XlFindLookIn.xlValues,
                 LookAt: whole ? ExcelInterop.XlLookAt.xlWhole : ExcelInterop.XlLookAt.xlPart,
                 SearchOrder: ExcelInterop.XlSearchOrder.xlByRows,
                 SearchDirection: ExcelInterop.XlSearchDirection.xlNext,
                 MatchCase: matchCase);
+            // If the last row is filtered out, Excel can report no match for this
+            // explicit After even when a visible cell matches. Retry from Excel's default.
+            found = FindFrom(last) ?? FindFrom(Type.Missing);
             if (found is null) yield break;
             var first = (string)found.Address[false, false];
             long count = 0;
@@ -595,7 +600,7 @@ public sealed partial class ExcelLiveService
 
     /// <summary>The table whose range overlaps the requested bounds (largest overlap wins);
     /// null when the range is not part of a table. Neighbouring tables are never matched.</summary>
-    private static ExcelInterop.ListObject? FindTable(ExcelWorksheet ws, RangeRef bounds, bool requireExact)
+    private static ExcelInterop.ListObject? FindTable(ExcelWorksheet ws, RangeRef bounds, bool mutating)
     {
         ExcelInterop.ListObjects? tables = null;
         ExcelInterop.ListObject? best = null;
@@ -614,8 +619,8 @@ public sealed partial class ExcelLiveService
                     var rows = Math.Min(tb.End.Row, bounds.End.Row) - Math.Max(tb.Start.Row, bounds.Start.Row) + 1;
                     var cols = Math.Min(tb.End.Column, bounds.End.Column) - Math.Max(tb.Start.Column, bounds.Start.Column) + 1;
                     var overlap = rows > 0 && cols > 0 ? (long)rows * cols : 0;
-                    if (requireExact && overlap > 0 && bounds.Address != tb.Address)
-                        throw OfficeMcpException.InvalidData($"для изменения фильтра укажите всю таблицу {tb.Address}");
+                    if (mutating && overlap > 0 && overlap != (long)bounds.RowCount * bounds.ColumnCount)
+                        throw OfficeMcpException.InvalidData($"диапазон фильтра {bounds.Address} выходит за границы таблицы {tb.Address}");
                     if (overlap > bestOverlap)
                     {
                         ComRelease.Release(best);

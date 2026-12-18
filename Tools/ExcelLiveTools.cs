@@ -136,8 +136,8 @@ public sealed partial class ExcelLiveTools(ExcelLiveService live)
 
     [McpServerTool(Name = "excel_live_trace_dependencies", ReadOnly = true, Idempotent = true)]
     [Description("Trace formula dependencies of a cell: precedents (cells it reads) and dependents (cells that read it). " +
-                 "Direct mode returns link areas; allLevels=true walks the whole same-sheet graph (capped, see truncated). " +
-                 "Also reports the first circular reference on the sheet, if any. Cross-sheet links are flagged, not traced.")]
+                 "Direct mode returns local addresses. allLevels=true follows same-sheet links (2000 per direction). " +
+                 "crossSheetReferences checks for '!' in the starting formula only. Dependents on other sheets are not discovered.")]
     public Task<DependencyTrace> TraceDependencies(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Worksheet name")] string sheet,

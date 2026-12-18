@@ -71,6 +71,7 @@ public sealed partial class ExcelLiveService
             throw OfficeMcpException.InvalidData("для пересчёта диапазона укажите лист (sheet) и книгу (workbook)");
         }
 
+        mode = mode?.ToLowerInvariant();
         if (mode is not (null or "automatic" or "manual"))
         {
             throw OfficeMcpException.InvalidData("режим пересчёта (mode) должен быть 'automatic' или 'manual'");
@@ -400,76 +401,62 @@ public sealed partial class ExcelLiveService
     private static string[] CollectLinks(ExcelWorksheet ws, CellRef start, bool precedents, bool allLevels, ref bool crossSheet, ref bool truncated)
     {
         var results = new List<string>();
-        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { start.Address };
+        var sheet = ws.Name;
+        var visited = new HashSet<(string Sheet, CellRef Cell)> { (sheet, start) };
         var queue = new Queue<CellRef>();
         queue.Enqueue(start);
-        var isStart = true;
 
-        while (queue.Count > 0)
+        while (queue.TryDequeue(out var current))
         {
-            var current = queue.Dequeue();
             ExcelRange? cell = null;
             ExcelRange? links = null;
+            ExcelInterop.Areas? areas = null;
             try
             {
                 cell = ws.Range[current.Address];
-                if (isStart && precedents && (bool)cell.HasFormula && FormulaText(cell).Contains('!'))
-                {
-                    crossSheet = true;
-                }
+                if (current == start && precedents && cell.HasFormula is true)
+                    crossSheet = FormulaText(cell).Contains('!');
 
                 try
                 {
-                    links = precedents ? cell.Precedents : cell.Dependents;
+                    links = precedents ? cell.DirectPrecedents : cell.DirectDependents;
                 }
-                catch (COMException)
+                catch (COMException ex) when (ex.HResult == unchecked((int)0x800A03EC))
                 {
-                    continue; // No same-sheet links (or links are cross-sheet only).
+                    continue; // Excel signals no direct links on this sheet.
                 }
 
-                foreach (ExcelRange area in links.Areas)
+                areas = links.Areas;
+                var count = areas.Count;
+                for (int i = 1; i <= count; i++)
                 {
+                    var area = areas[i];
+                    ExcelWorksheet? owner = null;
                     try
                     {
-                        foreach (ExcelRange linked in area)
+                        owner = area.Worksheet;
+                        var name = owner.Name;
+                        if (!StringComparer.OrdinalIgnoreCase.Equals(sheet, name)) continue;
+                        var bounds = RangeBounds(area);
+                        for (int row = bounds.Start.Row; row <= bounds.End.Row; row++)
+                        for (int col = bounds.Start.Column; col <= bounds.End.Column; col++)
                         {
-                            try
+                            var position = new CellRef(row, col);
+                            if (!visited.Add((name, position))) continue;
+                            if (results.Count == MaxTraceCells)
                             {
-                                var address = (string)linked.Address[false, false];
-                                if (visited.Add(address))
-                                {
-                                    results.Add(address);
-                                    if (visited.Count > MaxTraceCells)
-                                    {
-                                        truncated = true;
-                                        return results.ToArray();
-                                    }
-
-                                    if (allLevels)
-                                    {
-                                        queue.Enqueue(CellRef.Parse(address));
-                                    }
-                                }
+                                truncated = true;
+                                return results.ToArray();
                             }
-                            finally
-                            {
-                                ComRelease.Release(linked);
-                            }
+                            results.Add(position.Address);
+                            if (allLevels) queue.Enqueue(position);
                         }
                     }
-                    finally
-                    {
-                        ComRelease.Release(area);
-                    }
+                    finally { ComRelease.Release(owner, area); }
                 }
             }
-            finally
-            {
-                ComRelease.Release(links, cell);
-                isStart = false;
-            }
+            finally { ComRelease.Release(areas, links, cell); }
         }
-
         return results.ToArray();
     }
 

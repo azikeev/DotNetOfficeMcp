@@ -22,24 +22,13 @@ public sealed partial class ExcelLiveService
                 foreach (var ws in sheets)
                 {
                     var name = ws.Name;
-                    try
+                    if (!AppendSheet(result, name, errors, Positions(ws, errors), position =>
                     {
-                        foreach (var position in Positions(ws, errors))
-                        {
-                            token.ThrowIfCancellationRequested();
-                            if (!result.Add(() =>
-                            {
-                                var address = position.Address;
-                                var cell = ws.Range[address];
-                                try { return read(name, address, cell); }
-                                finally { ComRelease.Release(cell); }
-                            })) return result.Finish(true);
-                        }
-                    }
-                    catch (Exception ex) when (ex is COMException or InvalidComObjectException)
-                    {
-                        throw MapComError(ex, $"{(errors ? "find_errors" : "get_formulas")} / SpecialCells / {name}");
-                    }
+                        var address = position.Address;
+                        var cell = ws.Range[address];
+                        try { return read(name, address, cell); }
+                        finally { ComRelease.Release(cell); }
+                    }, token)) return result.Finish(true);
                 }
                 return result.Finish();
             }
@@ -51,11 +40,41 @@ public sealed partial class ExcelLiveService
         }, token);
     }
 
+    internal static bool AppendSheet<T>(PageBuilder<T> result, string name, bool errors,
+        IEnumerable<CellRef> positions, Func<CellRef, T> read, CancellationToken token = default)
+    {
+        try
+        {
+            foreach (var position in positions)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!result.Add(() => read(position))) return false;
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidComObjectException)
+        {
+            throw MapComError(ex, $"{(errors ? "find_errors" : "get_formulas")} / SpecialCells / {name}");
+        }
+    }
+
+    private static RangeRef RangeBounds(ExcelRange range)
+    {
+        ExcelRange? rows = null, columns = null;
+        try
+        {
+            rows = range.Rows;
+            columns = range.Columns;
+            return RangeRef.FromDimensions(new CellRef(range.Row, range.Column), rows.Count, columns.Count);
+        }
+        finally { ComRelease.Release(columns, rows); }
+    }
+
     private static IEnumerable<CellRef> Positions(ExcelWorksheet sheet, bool errors)
     {
         var used = sheet.UsedRange;
         RangeRef bounds;
-        try { bounds = RangeRef.Parse((string)used.Address[false, false]); }
+        try { bounds = RangeBounds(used); }
         finally { ComRelease.Release(used); }
 
         // Bound the area merge even when every other cell is a separate area.
@@ -100,6 +119,8 @@ public sealed partial class ExcelLiveService
             try
             {
                 matches = errors ? source.SpecialCells(type, XlSpecialCellsValue.xlErrors) : source.SpecialCells(type);
+                if (matches == null)
+                    throw new COMException("Excel не подтвердил отсутствие совпадений SpecialCells.");
             }
             catch (COMException ex) when (NoMatchingCells(ex)) { }
             if (matches == null) yield break;
@@ -108,7 +129,7 @@ public sealed partial class ExcelLiveService
             for (int i = 1; i <= count; i++)
             {
                 var area = areas[i];
-                try { yield return RangeRef.Parse((string)area.Address[false, false]); }
+                try { yield return RangeBounds(area); }
                 finally { ComRelease.Release(area); }
             }
         }
@@ -118,7 +139,8 @@ public sealed partial class ExcelLiveService
     // Excel uses 0x800A03EC for many unrelated errors. Unknown translations fail closed.
     internal static bool NoMatchingCells(COMException ex) =>
         ex.HResult == unchecked((int)0x800A03EC) &&
-        ex.Message.Trim().TrimEnd('.') is "No cells were found" or "Ячейки не найдены" or "Не найдено ни одной ячейки";
+        ex.Message.Trim().TrimEnd('.') is "No cells were found" or "Ячейки не найдены" or
+            "Не найдено ни одной ячейки" or "Не найдено ни одной ячейки, удовлетворяющей указанным условиям";
 
     private static bool MemberMissing(COMException ex) =>
         ex.HResult is unchecked((int)0x80020003) or unchecked((int)0x80020006);

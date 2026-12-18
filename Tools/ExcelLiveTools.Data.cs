@@ -92,7 +92,7 @@ public sealed partial class ExcelLiveTools
     [McpServerTool(Name = "excel_live_filter", Destructive = true, Idempotent = false)]
     [Description("Apply or clear an AutoFilter on a range or table (ListObject) in a workbook open in Excel. Provide column+criteria1 to filter " +
                  "(criteria1 like '>5', 'apple', '*text*'; optional criteria2 with op='and'/'or'). Omit criteria to " +
-                 "report the current status; clear=true removes the filter (table changes require the exact table range). Returns {autoFilter, filtered, range}.")]
+                 "report the current status; clear=true removes the filter (a range contained in a table targets the entire table). Returns {autoFilter, filtered, range}.")]
     public Task<FilterResult> Filter(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Worksheet")] string sheet,

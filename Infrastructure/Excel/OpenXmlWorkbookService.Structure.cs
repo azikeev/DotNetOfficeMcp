@@ -147,9 +147,7 @@ public sealed partial class OpenXmlWorkbookService
                 }
             }
 
-            changed |= RewriteFormulas(worksheet.Descendants<Formula>(), deletedName, "", deleted: true);
-            changed |= RewriteFormulas(worksheet.Descendants<Formula1>(), deletedName, "", deleted: true);
-            changed |= RewriteFormulas(worksheet.Descendants<Formula2>(), deletedName, "", deleted: true);
+            changed |= RewriteRuleSheets(worksheet, deletedName, "", deleted: true);
             if (changed)
             {
                 EnsureSheetEditable(worksheetPart);
@@ -218,9 +216,7 @@ public sealed partial class OpenXmlWorkbookService
             {
                 // Cell formulas plus conditional-formatting and data-validation formulas.
                 var changed = RewriteFormulas(worksheetPart.Worksheet!.Descendants<CellFormula>(), oldName, newName);
-                changed |= RewriteFormulas(worksheetPart.Worksheet.Descendants<Formula>(), oldName, newName);
-                changed |= RewriteFormulas(worksheetPart.Worksheet.Descendants<Formula1>(), oldName, newName);
-                changed |= RewriteFormulas(worksheetPart.Worksheet.Descendants<Formula2>(), oldName, newName);
+                changed |= RewriteRuleSheets(worksheetPart.Worksheet, oldName, newName);
                 if (changed)
                 {
                     EnsureSheetEditable(worksheetPart);
