@@ -46,6 +46,100 @@ public sealed partial class OpenXmlWorkbookService
         }
     }
 
+    private readonly record struct BandChange(string Sheet, bool Rows, bool Insert, int Start, int Count)
+    {
+        public int End => Start + Count - 1;
+    }
+
+    private static string? ShiftAddress(Sqref region, BandChange change, string label, bool allowDelete = true)
+    {
+        if (!region.MovesAlong(change.Rows)) return region.Text;
+        var first = AxisStart(region.Bounds, change.Rows);
+        var last = AxisEnd(region.Bounds, change.Rows);
+        CheckRectIntersection(first, last, change.Rows, change.Insert, change.Start, change.End, label);
+        if (last < change.Start) return region.Text;
+        if (!change.Insert && last <= change.End)
+        {
+            if (allowDelete) return null;
+            throw OfficeMcpException.InvalidData($"удаление затрагивает {label}; используйте Live");
+        }
+        if (change.Insert && last > (change.Rows ? CellRef.MaxRow : CellRef.MaxColumn) - change.Count)
+            throw OfficeMcpException.InvalidData($"переполнение адреса {label}; используйте Live");
+        return region.Shift(change.Rows, change.Insert ? change.Count : -change.Count);
+    }
+
+    private static string? LinkTarget(string text, string owner, string sheet, string? rename, BandChange? change)
+    {
+        var prefix = text.StartsWith('#') ? "#" : "";
+        var pos = prefix.Length;
+        var qualified = TryReadSheetName(text, ref pos, out var name) && pos < text.Length && text[pos] == '!';
+        if (!(qualified ? name : owner).Equals(sheet, StringComparison.OrdinalIgnoreCase)) return text;
+        var token = text[(qualified ? pos + 1 : prefix.Length)..];
+        if (change is null)
+            return !qualified ? text : rename is null ? null : prefix + QuoteSheetName(rename) + "!" + token;
+        if (!TryParseSqrefToken(token, out var bounds, out var kind))
+        {
+            if (token.Contains(':') || token.Contains('!'))
+                throw OfficeMcpException.InvalidData($"непонятная цель гиперссылки '{text}'; используйте Live");
+            return text; // A defined name follows the name's own definition.
+        }
+        var result = ShiftAddress(new(token, bounds, kind), change.Value, $"цель гиперссылки '{text}'");
+        return result is null ? null : text[..^token.Length] + result;
+    }
+
+    private static void PlanLinks(WorkbookPart book, List<Action> edits, string sheet,
+        BandChange? change = null, string? rename = null)
+    {
+        foreach (var (tab, part) in GridSheets(book))
+        {
+            var owner = tab.Name!.Value!;
+            if (part.Worksheet!.GetFirstChild<Hyperlinks>() is not { } links) continue;
+            foreach (var link in links.Elements<Hyperlink>())
+            {
+                var place = link.Reference?.Value;
+                var target = link.Location?.Value;
+                var remove = false;
+                if (change is { } band && owner.Equals(sheet, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (place is null || !TryParseSqrefToken(place, out var bounds, out var kind) || kind != SqrefKind.Cells)
+                        throw OfficeMcpException.InvalidData($"адрес гиперссылки '{place}'; используйте Live");
+                    place = ShiftAddress(new(place, bounds, kind), band, $"гиперссылку '{place}'", bounds.Start == bounds.End);
+                    remove = place is null;
+                }
+                if (!remove && link.Id is null && target is not null)
+                {
+                    target = LinkTarget(target, owner, sheet, rename, change);
+                    remove = target is null;
+                }
+                if (!remove && place == link.Reference?.Value && target == link.Location?.Value) continue;
+                EnsureSheetEditable(part);
+                edits.Add(() =>
+                {
+                    if (remove)
+                    {
+                        link.Remove();
+                        if (!links.HasChildren) links.Remove();
+                        if (link.Id?.Value is { } id && !part.Worksheet.Descendants().Any(e =>
+                            e.GetAttributes().Any(a => a.NamespaceUri == RelationshipsNamespace && a.Value == id)))
+                            part.DeleteReferenceRelationship(id);
+                    }
+                    else
+                    {
+                        link.Reference = place;
+                        if (target is not null) link.Location = target;
+                    }
+                });
+            }
+        }
+    }
+
+    private static void RewriteLinks(WorkbookPart book, string sheet, string? rename = null)
+    {
+        var edits = new List<Action>();
+        PlanLinks(book, edits, sheet, rename: rename);
+        foreach (var edit in edits) edit();
+    }
+
     private static Sqref[] ParseSqref(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) throw OfficeMcpException.InvalidData("пустой sqref; используйте Live");

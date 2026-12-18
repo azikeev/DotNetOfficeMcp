@@ -194,7 +194,9 @@ public sealed partial class OpenXmlWorkbookService
             }
         }
 
-        return PlanSortEdits(EnumerateSortStates(part), rows, insert, start, end, count, growingTable, removedFilter);
+        var edits = PlanSortEdits(EnumerateSortStates(part), rows, insert, start, end, count, growingTable, removedFilter);
+        PlanLinks(book, edits, owner, new BandChange(owner, rows, insert, start, count));
+        return edits;
     }
 
     private static IEnumerable<SortState> EnumerateSortStates(WorksheetPart part)
@@ -577,7 +579,6 @@ public sealed partial class OpenXmlWorkbookService
             }
         }
 
-        ShiftHyperlinks(part, rows, insert, start, end, count);
         ShiftComments(part, rows, insert, start, end, count);
         ShiftFormulaGroupReferences(worksheet, rows, insert, start, end, count);
         ShiftRangeList(DataValidationRules(worksheet).ToList(), rows, insert, start, end, count,
@@ -771,54 +772,6 @@ public sealed partial class OpenXmlWorkbookService
                 tableParts.Remove();
             }
         }
-    }
-
-    private static void ShiftHyperlinks(WorksheetPart part, bool rows, bool insert, int start, int end, int count)
-    {
-        var worksheet = part.Worksheet!;
-        var hyperlinks = worksheet.GetFirstChild<Hyperlinks>();
-        if (hyperlinks is null)
-        {
-            return;
-        }
-
-        foreach (var hyperlink in hyperlinks.Elements<Hyperlink>().ToList())
-        {
-            if (string.IsNullOrEmpty(hyperlink.Reference?.Value))
-            {
-                continue;
-            }
-
-            var pos = CellRef.Parse(hyperlink.Reference.Value!);
-            var axis = rows ? pos.Row : pos.Column;
-
-            if (!insert && axis >= start && axis <= end)
-            {
-                if (hyperlink.Id?.Value is { Length: > 0 } relId
-                    && !hyperlinks.Elements<Hyperlink>().Any(h => !ReferenceEquals(h, hyperlink) && h.Id?.Value == relId))
-                {
-                    part.DeleteReferenceRelationship(relId);
-                }
-
-                hyperlink.Remove();
-                continue;
-            }
-
-            var shift = insert ? (axis >= start ? count : 0) : (axis > end ? -count : 0);
-            if (shift != 0)
-            {
-                hyperlink.Reference = rows
-                    ? new CellRef(pos.Row + shift, pos.Column).Address
-                    : new CellRef(pos.Row, pos.Column + shift).Address;
-            }
-        }
-
-        if (hyperlinks.HasChildren)
-        {
-            return;
-        }
-
-        hyperlinks.Remove();
     }
 
     private static void ShiftComments(WorksheetPart part, bool rows, bool insert, int start, int end, int count)
