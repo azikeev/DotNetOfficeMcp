@@ -21,7 +21,7 @@ public sealed partial class OpenXmlWorkbookService
 
     /// <summary>Throws InvalidData when the band [start, start+count-1] cuts an object that cannot be
     /// shifted or removed wholesale. growingTable is the one table allowed to grow (AddTableRow).</summary>
-    private static List<Action> CheckBandEdit(WorksheetPart part, bool rows, bool insert, int start, int count, Table? growingTable = null)
+    private static List<Action> CheckBandEdit(WorksheetPart part, WorkbookChanges changes, bool rows, bool insert, int start, int count, Table? growingTable = null)
     {
         var end = start + count - 1;
         var worksheet = part.Worksheet!;
@@ -195,7 +195,10 @@ public sealed partial class OpenXmlWorkbookService
         }
 
         var edits = PlanSortEdits(EnumerateSortStates(part), rows, insert, start, end, count, growingTable, removedFilter);
-        PlanLinks(book, edits, owner, new BandChange(owner, rows, insert, start, count));
+        var change = new BandChange(owner, rows, insert, start, count);
+        PlanLinks(book, edits, owner, change);
+        PlanNames(context, change, edits, changes);
+        PlanRules(book, change, edits);
         return edits;
     }
 
@@ -581,11 +584,9 @@ public sealed partial class OpenXmlWorkbookService
 
         ShiftComments(part, rows, insert, start, end, count);
         ShiftFormulaGroupReferences(worksheet, rows, insert, start, end, count);
-        ShiftRangeList(DataValidationRules(worksheet).ToList(), rows, insert, start, end, count,
-            v => v.SequenceOfReferences?.InnerText, (v, s) => v.SequenceOfReferences = new ListValue<StringValue> { InnerText = s });
         if (worksheet.GetFirstChild<DataValidations>() is { } validations)
         {
-            // ShiftRangeList dropped rules whose every region was deleted; keep the container honest.
+            // PlanRules dropped rules whose every region was deleted; keep the container honest.
             var remaining = validations.Elements<DataValidation>().Count();
             if (remaining > 0)
             {
@@ -597,8 +598,6 @@ public sealed partial class OpenXmlWorkbookService
             }
         }
 
-        ShiftRangeList(worksheet.Elements<ConditionalFormatting>().ToList(), rows, insert, start, end, count,
-            c => c.SequenceOfReferences?.InnerText, (c, s) => c.SequenceOfReferences = new ListValue<StringValue> { InnerText = s });
         ShiftSheetAutoFilter(part, rows, insert, start, end, count);
     }
 
@@ -856,50 +855,6 @@ public sealed partial class OpenXmlWorkbookService
                 ? new RangeRef(new CellRef(bounds.Start.Row + shift, bounds.Start.Column), new CellRef(bounds.End.Row + shift, bounds.End.Column))
                 : new RangeRef(new CellRef(bounds.Start.Row, bounds.Start.Column + shift), new CellRef(bounds.End.Row, bounds.End.Column + shift));
             f.Reference = shifted.Address;
-        }
-    }
-
-    private static void ShiftRangeList<T>(List<T> elements, bool rows, bool insert, int start, int end, int count,
-        Func<T, string?> get, Action<T, string> set)
-        where T : OpenXmlElement
-    {
-        foreach (var element in elements)
-        {
-            var raw = get(element);
-            if (string.IsNullOrEmpty(raw))
-            {
-                continue;
-            }
-
-            var kept = new List<string>();
-            foreach (var region in ParseSqref(raw))
-            {
-                if (!region.MovesAlong(rows))
-                {
-                    kept.Add(region.Text);
-                    continue;
-                }
-                var bounds = region.Bounds;
-                var os = AxisStart(bounds, rows);
-                var oe = AxisEnd(bounds, rows);
-
-                if (!insert && os >= start && oe <= end)
-                {
-                    continue;
-                }
-
-                var shift = insert ? (os >= start ? count : 0) : (os > end ? -count : 0);
-                kept.Add(region.Shift(rows, shift));
-            }
-
-            if (kept.Count == 0)
-            {
-                element.Remove();
-            }
-            else
-            {
-                set(element, string.Join(" ", kept));
-            }
         }
     }
 

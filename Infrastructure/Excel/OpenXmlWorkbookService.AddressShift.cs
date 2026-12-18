@@ -1,6 +1,7 @@
 using X14 = DocumentFormat.OpenXml.Office2010.Excel;
 using Xm = DocumentFormat.OpenXml.Office.Excel;
 using DC = DocumentFormat.OpenXml.Drawing.Charts;
+using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Spreadsheet;
 using OfficeDotNetMCP.Infrastructure.Office;
@@ -223,5 +224,149 @@ public sealed partial class OpenXmlWorkbookService
                 if (band)
                     foreach (var location in group.Descendants<Xm.ReferenceSequence>()) Check(location.Text, owner);
             }
+    }
+
+    private readonly record struct FormulaContext(string? OwnerSheet, CellRef? Anchor, CellRef? NewAnchor);
+
+    // Copy untouched spans verbatim. Structural edits move absolute and relative references
+    // alike. A relative rule reference is stored as the target at the first cell of sqref.
+    private static string ShiftFormulaRefs(string formula, FormulaContext context, BandChange change)
+    {
+        OfficeMcpException Ambiguous() => OfficeMcpException.InvalidData(
+            $"неоднозначная ссылка в формуле '{formula}' ({context.OwnerSheet ?? "книга"}); используйте Live");
+        var result = new System.Text.StringBuilder();
+        var copied = 0;
+        for (var i = 0; i < formula.Length;)
+        {
+            if (formula[i] == '"')
+            {
+                i = formula.IndexOf('"', i + 1);
+                if (i < 0) throw Ambiguous();
+                i++;
+                continue;
+            }
+            if (formula[i] == '[')
+            {
+                i = SkipBracketRegion(formula, i);
+                var pos = i;
+                if (TryReadSheetName(formula, ref pos, out _) && pos < formula.Length && formula[pos] == '!')
+                    i = SkipCellReference(formula, pos + 1);
+                continue;
+            }
+            if (formula[i] == '#')
+            {
+                while (++i < formula.Length && (char.IsLetterOrDigit(formula[i]) || formula[i] is '!' or '?')) { }
+                continue;
+            }
+            var begin = i;
+            string token;
+            if (formula[i] == '\'')
+            {
+                if (!TryReadSheetName(formula, ref i, out token)) throw Ambiguous();
+            }
+            else
+            {
+                i = SkipCellReference(formula, i);
+                if (i == begin) { i++; continue; }
+                token = formula[begin..i];
+            }
+            var owner = context.OwnerSheet;
+            var peek = i;
+            while (peek < formula.Length && char.IsWhiteSpace(formula[peek])) peek++;
+            if (peek < formula.Length && formula[peek] == '(')
+            {
+                if (token.Split('.').Last().ToUpperInvariant() is "INDIRECT" or "OFFSET") throw Ambiguous();
+                continue;
+            }
+            if (peek < formula.Length && formula[peek] == '!')
+            {
+                owner = token;
+                begin = peek + 1;
+                i = SkipCellReference(formula, begin);
+                if (owner.Contains('[')) continue;
+                if (owner.Contains(':') || i == begin) throw Ambiguous();
+                token = formula[begin..i];
+            }
+            if (i < formula.Length && formula[i] == '[') continue;
+            if (!TryParseSqrefToken(token, out var bounds, out var kind))
+            {
+                if (token.Contains(':')) throw Ambiguous();
+                continue;
+            }
+            if (owner is null) throw Ambiguous();
+            if (!owner.Equals(change.Sheet, StringComparison.OrdinalIgnoreCase)) continue;
+            var shifted = ShiftAddress(new(token, bounds, kind), change, $"ссылку '{token}'", allowDelete: false)!;
+            if (context.Anchor is not null && context.NewAnchor is null) throw Ambiguous();
+            result.Append(formula, copied, begin - copied).Append(shifted);
+            copied = i;
+        }
+        return result.Append(formula, copied, formula.Length - copied).ToString();
+    }
+
+    private static void PlanNames(ScanContext context, BandChange change, List<Action> edits, WorkbookChanges changes)
+    {
+        var visiting = new HashSet<NameKey>();
+        var done = new HashSet<NameKey>();
+        void Visit(NameKey key)
+        {
+            if (done.Contains(key)) return;
+            if (!visiting.Add(key) || visiting.Count > 256)
+                throw OfficeMcpException.InvalidData($"цикл или слишком длинная цепочка имён '{key.Name}'; используйте Live");
+            var name = context.Names[key];
+            if (!key.Name.Equals("_xlnm._FilterDatabase", StringComparison.OrdinalIgnoreCase))
+            {
+                var text = ShiftFormulaRefs(name.Text, new(key.Scope, null, null), change);
+                foreach (var child in ScanFormulaRefs(name.Text, context, key.Scope).Names) Visit(child);
+                if (text != name.Text)
+                {
+                    changes.Names.Add(key);
+                    edits.Add(() => name.Text = text);
+                }
+            }
+            visiting.Remove(key);
+            done.Add(key);
+        }
+        foreach (var key in context.Names.Keys) Visit(key);
+    }
+
+    private static void PlanRules(WorkbookPart book, BandChange change, List<Action> edits)
+    {
+        foreach (var (tab, part) in GridSheets(book))
+        {
+            var owner = tab.Name!.Value!;
+            var local = owner.Equals(change.Sheet, StringComparison.OrdinalIgnoreCase);
+            void Plan(OpenXmlElement rule, string? refs, Action<string> assign)
+            {
+                var regions = ParseSqref(refs);
+                var kept = local ? regions.Select(r => ShiftAddress(r, change, $"правило '{refs}'"))
+                    .OfType<string>().ToArray() : regions.Select(r => r.Text).ToArray();
+                if (kept.Length == 0)
+                {
+                    edits.Add(rule.Remove);
+                    return;
+                }
+                var newRefs = string.Join(" ", kept);
+                if (newRefs != refs)
+                {
+                    EnsureSheetEditable(part);
+                    edits.Add(() => assign(newRefs));
+                }
+                var anchor = regions[0].Bounds.Start;
+                var newAnchor = ParseSqref(kept[0])[0].Bounds.Start;
+                foreach (var formula in rule.Descendants<OpenXmlLeafTextElement>().Where(f => f is Formula or Formula1 or Formula2))
+                {
+                    var text = ShiftFormulaRefs(formula.Text, new(owner, anchor, newAnchor), change);
+                    if (text == formula.Text) continue;
+                    EnsureSheetEditable(part);
+                    edits.Add(() => formula.Text = text);
+                }
+            }
+
+            var sheet = part.Worksheet!;
+            foreach (var cf in sheet.Elements<ConditionalFormatting>())
+                Plan(cf, cf.SequenceOfReferences?.InnerText, s => cf.SequenceOfReferences = new() { InnerText = s });
+            foreach (var dv in DataValidationRules(sheet))
+                Plan(dv, dv.SequenceOfReferences?.InnerText, s => dv.SequenceOfReferences = new() { InnerText = s });
+        }
     }
 }
