@@ -226,7 +226,7 @@ public sealed partial class OpenXmlWorkbookService
             }
     }
 
-    private readonly record struct FormulaContext(string? OwnerSheet, CellRef? Anchor, CellRef? NewAnchor);
+    private readonly record struct FormulaContext(string? OwnerSheet, CellRef? Anchor, CellRef? NewAnchor, Sqref[]? Areas = null);
 
     // Copy untouched spans verbatim. Structural edits move absolute and relative references
     // alike. A relative rule reference is stored as the target at the first cell of sqref.
@@ -294,9 +294,10 @@ public sealed partial class OpenXmlWorkbookService
                 continue;
             }
             if (owner is null) throw Ambiguous();
-            if (!owner.Equals(change.Sheet, StringComparison.OrdinalIgnoreCase)) continue;
+            var targetMoves = owner.Equals(change.Sheet, StringComparison.OrdinalIgnoreCase);
+            CheckRelativeSpan(context, token, change, targetMoves);
+            if (!targetMoves) continue;
             var shifted = ShiftAddress(new(token, bounds, kind), change, $"ссылку '{token}'", allowDelete: false)!;
-            if (context.Anchor is not null && context.NewAnchor is null) throw Ambiguous();
             result.Append(formula, copied, begin - copied).Append(shifted);
             copied = i;
         }
@@ -342,7 +343,7 @@ public sealed partial class OpenXmlWorkbookService
                     .OfType<string>().ToArray() : regions.Select(r => r.Text).ToArray();
                 if (kept.Length == 0)
                 {
-                    edits.Add(rule.Remove);
+                    edits.Add(() => RemoveRule(rule));
                     return;
                 }
                 var newRefs = string.Join(" ", kept);
@@ -353,20 +354,114 @@ public sealed partial class OpenXmlWorkbookService
                 }
                 var anchor = regions[0].Bounds.Start;
                 var newAnchor = ParseSqref(kept[0])[0].Bounds.Start;
-                foreach (var formula in rule.Descendants<OpenXmlLeafTextElement>().Where(f => f is Formula or Formula1 or Formula2))
+                foreach (var (formula, set) in RuleFormulas(rule))
                 {
-                    var text = ShiftFormulaRefs(formula.Text, new(owner, anchor, newAnchor), change);
-                    if (text == formula.Text) continue;
+                    var text = ShiftFormulaRefs(formula, new(owner, anchor, newAnchor, regions), change);
+                    if (text == formula) continue;
                     EnsureSheetEditable(part);
-                    edits.Add(() => formula.Text = text);
+                    edits.Add(() => set(text));
                 }
             }
 
             var sheet = part.Worksheet!;
+            if (local) CheckExtendedPairs(sheet);
+            foreach (var rule in sheet.Descendants().Where(r => r is X14.DataValidation or X14.ConditionalFormatting))
+            {
+                var refs = rule.Elements<Xm.ReferenceSequence>().ToArray();
+                if (refs.Length != 1) throw OfficeMcpException.InvalidData("неоднозначный адрес x14; используйте Live");
+                Plan(rule, refs[0].Text, s => refs[0].Text = s);
+            }
             foreach (var cf in sheet.Elements<ConditionalFormatting>())
                 Plan(cf, cf.SequenceOfReferences?.InnerText, s => cf.SequenceOfReferences = new() { InnerText = s });
             foreach (var dv in DataValidationRules(sheet))
                 Plan(dv, dv.SequenceOfReferences?.InnerText, s => dv.SequenceOfReferences = new() { InnerText = s });
         }
+    }
+
+    private static void CheckRelativeSpan(FormulaContext context, string token, BandChange change, bool targetMoves)
+    {
+        if (context.Anchor is not { } anchor || context.NewAnchor is not { } next || context.Areas is null) return;
+        var parsed = ParseRangeToken(token, "_")!;
+        var rows = change.Rows;
+        var delta = (rows ? next.Row - anchor.Row : next.Column - anchor.Column);
+        var origin = rows ? anchor.Row : anchor.Column;
+        var local = change.Sheet.Equals(context.OwnerSheet, StringComparison.OrdinalIgnoreCase);
+        int Motion(int pos) => pos < change.Start ? 0 : change.Insert ? change.Count : pos > change.End ? -change.Count : int.MinValue;
+        void Verify(int pos, bool absolute)
+        {
+            if (absolute) return;
+            foreach (var area in context.Areas)
+            {
+                var start = AxisStart(area.Bounds, rows);
+                var end = AxisEnd(area.Bounds, rows);
+                if (local && !change.Insert && start >= change.Start && end <= change.End) continue;
+                // Both the rule and its targets must translate uniformly over each
+                // surviving region. Splitting one rule into several is unsupported.
+                if (local && (Motion(start) != delta || Motion(end) != delta) ||
+                    targetMoves && (Motion(pos + start - origin) != Motion(pos) || Motion(pos + end - origin) != Motion(pos)))
+                    throw OfficeMcpException.InvalidData($"относительная ссылка '{token}' меняет смещение внутри правила; используйте Live");
+            }
+        }
+        Verify(rows ? parsed.R1 : parsed.C1, rows ? parsed.AbsR1 : parsed.AbsC1);
+        Verify(rows ? parsed.R2 : parsed.C2, rows ? parsed.AbsR2 : parsed.AbsC2);
+    }
+
+    private static void CheckExtendedPairs(Worksheet sheet)
+    {
+        var ids = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var extension in sheet.Descendants<X14.ConditionalFormatting>())
+            foreach (var rule in extension.Elements<X14.ConditionalFormattingRule>())
+                if (rule.Id?.Value is { } id && !ids.TryAdd(id, extension.GetFirstChild<Xm.ReferenceSequence>()?.Text))
+                    throw OfficeMcpException.InvalidData($"повторный идентификатор x14 '{id}'; используйте Live");
+        foreach (var cf in sheet.Elements<ConditionalFormatting>())
+            foreach (var id in cf.Descendants<X14.Id>())
+                if (!ids.Remove(id.Text, out var refs) || refs != cf.SequenceOfReferences?.InnerText)
+                    throw OfficeMcpException.InvalidData($"несогласованный идентификатор x14 '{id.Text}'; используйте Live");
+    }
+
+    private static void GuardExtendedOverlap(Worksheet sheet, RangeRef bounds, bool validation)
+    {
+        IEnumerable<OpenXmlElement> rules = validation ? sheet.Descendants<X14.DataValidation>() :
+            sheet.Descendants<X14.ConditionalFormatting>();
+        if (rules.Any(rule => SqrefIntersects(rule.GetFirstChild<Xm.ReferenceSequence>()?.Text, bounds)))
+            throw OfficeMcpException.InvalidData($"диапазон '{bounds.Address}' пересекает правило x14; используйте Live");
+    }
+
+    private static void RemoveRule(OpenXmlElement rule)
+    {
+        var parent = rule.Parent!;
+        rule.Remove();
+        if (parent is X14.DataValidations validations) validations.Count = (uint)validations.Elements<X14.DataValidation>().Count();
+        if (parent is not (X14.DataValidations or X14.ConditionalFormattings) || parent.HasChildren) return;
+        var extension = parent.Parent!;
+        parent.Remove();
+        if (extension is not WorksheetExtension || extension.HasChildren) return;
+        var list = extension.Parent!;
+        extension.Remove();
+        if (!list.HasChildren) list.Remove();
+    }
+
+    private static IEnumerable<(string Text, Action<string> Set)> RuleFormulas(OpenXmlElement rule)
+    {
+        foreach (var formula in rule.Descendants<OpenXmlLeafTextElement>().Where(f => f is Formula or Formula1 or Formula2 or Xm.Formula))
+            yield return (formula.Text, s => formula.Text = s);
+        foreach (var threshold in rule.Descendants<ConditionalFormatValueObject>())
+            if (threshold.Type?.Value == ConditionalFormatValueObjectValues.Formula && threshold.Val?.Value is { } text)
+                yield return (text, s => threshold.Val = s);
+    }
+
+    private static bool RewriteRuleSheets(Worksheet sheet, string oldName, string newName, bool deleted = false)
+    {
+        var changed = false;
+        foreach (var rule in sheet.Descendants().Where(r =>
+            r is ConditionalFormatting or DataValidation or X14.ConditionalFormatting or X14.DataValidation))
+            foreach (var (formula, set) in RuleFormulas(rule))
+            {
+                var text = RewriteSheetRefs(formula, oldName, newName, deleted);
+                if (text == formula) continue;
+                set(text);
+                changed = true;
+            }
+        return changed;
     }
 }

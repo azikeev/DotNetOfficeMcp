@@ -69,6 +69,7 @@ public sealed partial class OpenXmlWorkbookService
 
             if (type == "clear")
             {
+                GuardExtendedOverlap(worksheet, bounds, validation: false);
                 RemoveConditionalFormatting(worksheet, bounds);
                 worksheet.Save();
                 return bounds.Address;
@@ -102,11 +103,13 @@ public sealed partial class OpenXmlWorkbookService
 
             if (type == "clear")
             {
+                GuardExtendedOverlap(worksheet, bounds, validation: true);
                 RemoveDataValidations(worksheet, bounds);
                 worksheet.Save();
                 return bounds.Address;
             }
 
+            GuardExtendedOverlap(worksheet, bounds, validation: true);
             var validation = BuildDataValidation(spec, type, bounds);
             var validations = EnsureDataValidations(worksheet);
             RemoveOverlappingValidations(validations, bounds);
