@@ -14,6 +14,9 @@ namespace OfficeDotNetMCP.Infrastructure.Excel;
 internal sealed class StylesheetEditor
 {
     private readonly Stylesheet styles;
+    private readonly CellFormat[] sourceFormats;
+    private readonly Font[] sourceFonts;
+    private readonly Border[] sourceBorders;
 
     public StylesheetEditor(WorkbookPart workbookPart)
     {
@@ -40,6 +43,10 @@ internal sealed class StylesheetEditor
         styles.CellStyleFormats ??= new CellStyleFormats(new CellFormat()) { Count = 1 };
         styles.CellFormats ??= new CellFormats(new CellFormat()) { Count = 1 };
         styles.CellStyles ??= new CellStyles(new CellStyle { Name = "Normal", FormatId = 0, BuiltinId = 0 }) { Count = 1 };
+        // Appending new styles must not make an invalid reference in a later cell valid.
+        sourceFormats = styles.CellFormats.Elements<CellFormat>().ToArray();
+        sourceFonts = styles.Fonts.Elements<Font>().ToArray();
+        sourceBorders = styles.Borders.Elements<Border>().ToArray();
     }
 
     /// <summary>Applies a number format code to a clone of the current cell format; returns the new xf index.</summary>
@@ -65,7 +72,7 @@ internal sealed class StylesheetEditor
             || spec.FontName is not null || spec.FontSize is not null || spec.FontColor is not null;
         if (touchesFont)
         {
-            var baseFont = styles.Fonts!.Elements<Font>().ElementAt((int)(xf.FontId?.Value ?? 0u));
+            var baseFont = SourceStyle(sourceFonts, xf.FontId?.Value ?? 0u, "fontId");
             xf.FontId = DedupeFont(BuildFont(baseFont, spec));
             xf.ApplyFont = true;
         }
@@ -84,7 +91,7 @@ internal sealed class StylesheetEditor
 
         if (spec.BorderStyle is not null)
         {
-            var baseBorder = styles.Borders!.Elements<Border>().ElementAt((int)(xf.BorderId?.Value ?? 0u));
+            var baseBorder = SourceStyle(sourceBorders, xf.BorderId?.Value ?? 0u, "borderId");
             xf.BorderId = DedupeBorder(BuildBorder(baseBorder, spec.BorderStyle, spec.BorderColor));
             xf.ApplyBorder = true;
         }
@@ -193,17 +200,18 @@ internal sealed class StylesheetEditor
         return nextId;
     }
 
-    private CellFormat CloneXf(uint? currentXf)
+    private static T SourceStyle<T>(T[] items, uint index, string field)
     {
-        var index = (int)(currentXf ?? 0u);
-        var formats = styles.CellFormats!.Elements<CellFormat>().ToList();
-        if (index < 0 || index >= formats.Count)
+        if (index >= items.Length)
         {
-            index = 0;
+            throw OfficeMcpException.InvalidData(
+                $"styles.xml: индекс {field}={index} вне диапазона; восстановите стили в Excel");
         }
-
-        return (CellFormat)formats[index].CloneNode(true);
+        return items[index];
     }
+
+    private CellFormat CloneXf(uint? currentXf) =>
+        (CellFormat)SourceStyle(sourceFormats, currentXf ?? 0u, "cellXfs").CloneNode(true);
 
     private Font BuildFont(Font baseFont, CellFormatSpec spec)
     {
