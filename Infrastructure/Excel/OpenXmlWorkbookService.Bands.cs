@@ -25,6 +25,10 @@ public sealed partial class OpenXmlWorkbookService
     {
         var end = start + count - 1;
         var worksheet = part.Worksheet!;
+        var book = ((SpreadsheetDocument)part.OpenXmlPackage).WorkbookPart!;
+        var owner = GridSheets(book).Single(pair => pair.Item2 == part).Item1.Name!.Value!;
+        var context = BandContext(book);
+        CheckVisualSources(book, owner, true, context);
 
         if (insert)
         {

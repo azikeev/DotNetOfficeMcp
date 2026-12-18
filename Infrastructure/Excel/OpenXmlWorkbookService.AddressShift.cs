@@ -1,3 +1,8 @@
+using X14 = DocumentFormat.OpenXml.Office2010.Excel;
+using Xm = DocumentFormat.OpenXml.Office.Excel;
+using DC = DocumentFormat.OpenXml.Drawing.Charts;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Spreadsheet;
 using OfficeDotNetMCP.Infrastructure.Office;
 
 namespace OfficeDotNetMCP.Infrastructure.Excel;
@@ -47,5 +52,82 @@ public sealed partial class OpenXmlWorkbookService
         return text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(token =>
             TryParseSqrefToken(token, out var bounds, out var kind) ? new Sqref(token, bounds, kind)
                 : throw OfficeMcpException.InvalidData($"непонятный адрес sqref '{token}'; используйте Live")).ToArray();
+    }
+
+    private static IEnumerable<ChartPart> EnumerateChartParts(WorkbookPart book) =>
+        book.WorksheetParts.Select(p => p.DrawingsPart).Concat(book.ChartsheetParts.Select(p => p.DrawingsPart))
+            .OfType<DrawingsPart>().SelectMany(p => p.ChartParts).DistinctBy(p => p.Uri);
+
+    private static void RewriteChartSources(WorkbookPart book, string oldName, string newName, bool deleted)
+    {
+        foreach (var part in EnumerateChartParts(book))
+            if (part.ChartSpace is { } chart && RewriteFormulas(chart.Descendants<DC.Formula>(), oldName, newName, deleted))
+            {
+                foreach (var owner in part.GetParentParts().OfType<DrawingsPart>().SelectMany(d => d.GetParentParts()).OfType<WorksheetPart>())
+                    EnsureSheetEditable(owner);
+                chart.Save();
+            }
+    }
+
+    private static ScanContext BandContext(WorkbookPart book)
+    {
+        var order = book.Workbook!.Descendants<Sheet>().Select(s => s.Name!.Value!).ToArray();
+        var context = new ScanContext
+        {
+            CurrentSheets = new(order, StringComparer.OrdinalIgnoreCase),
+            SheetOrderBeforeDelete = order, DeletedTableNames = [], DeletedSheetName = "",
+            Tables = new(StringComparer.OrdinalIgnoreCase), Names = []
+        };
+        foreach (var name in book.Workbook.Descendants<DefinedName>())
+        {
+            var scope = name.LocalSheetId is { } id && id.Value < order.Length ? order[id.Value] : null;
+            context.Names[NameKey.Create(scope, name.Name!.Value!)] = name;
+        }
+        foreach (var (sheet, part) in GridSheets(book))
+            foreach (var table in TablesOnSheet(part))
+            {
+                var span = new TableSpan(sheet.Name!.Value!, RangeRef.Parse(table.Reference!.Value!));
+                if (table.Name?.Value is { } name) context.Tables[name] = span;
+                if (table.DisplayName?.Value is { } display) context.Tables[display] = span;
+            }
+        return context;
+    }
+
+    private static void CheckVisualSources(WorkbookPart book, string sheet, bool band, ScanContext context)
+    {
+        void Check(string source, string? owner)
+        {
+            var visiting = new HashSet<NameKey>();
+            var done = new HashSet<NameKey>();
+            bool Depends(string text, string? scope)
+            {
+                if (string.IsNullOrWhiteSpace(text)) return true;
+                var refs = ScanFormulaRefs(text, context, scope);
+                if (refs.Uncertain || refs.Ranges.Any(r => r.Sheet.Equals(sheet, StringComparison.OrdinalIgnoreCase))) return true;
+                foreach (var key in refs.Names)
+                {
+                    if (done.Contains(key)) continue;
+                    if (!visiting.Add(key) || visiting.Count > 256 || Depends(context.Names[key].Text, key.Scope)) return true;
+                    visiting.Remove(key);
+                    done.Add(key);
+                }
+                return false;
+            }
+            if (Depends(source, owner))
+                throw OfficeMcpException.InvalidData($"источник диаграммы или спарклайна '{source}' может зависеть от листа '{sheet}'; используйте Live");
+        }
+
+        if (band)
+            foreach (var chart in EnumerateChartParts(book))
+                foreach (var formula in chart.ChartSpace!.Descendants<DC.Formula>()) Check(formula.Text, null);
+
+        foreach (var (tab, part) in GridSheets(book))
+            foreach (var group in part.Worksheet!.Descendants<X14.SparklineGroup>())
+            {
+                var owner = tab.Name!.Value!;
+                foreach (var source in group.Descendants<Xm.Formula>()) Check(source.Text, owner);
+                if (band)
+                    foreach (var location in group.Descendants<Xm.ReferenceSequence>()) Check(location.Text, owner);
+            }
     }
 }
