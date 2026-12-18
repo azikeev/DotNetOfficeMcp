@@ -107,9 +107,10 @@ public sealed partial class OpenXmlWorkbookService
 
         foreach (var validation in DataValidationRules(worksheet))
         {
-            foreach (var range in (validation.SequenceOfReferences?.InnerText ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var region in ParseSqref(validation.SequenceOfReferences?.InnerText))
             {
-                var bounds = RangeRef.Parse(range);
+                if (!region.MovesAlong(rows)) continue;
+                var (range, bounds, _) = region;
                 CheckRectIntersection(AxisStart(bounds, rows), AxisEnd(bounds, rows), rows, insert, start, end,
                     $"проверкой ввода '{range}'");
             }
@@ -117,9 +118,10 @@ public sealed partial class OpenXmlWorkbookService
 
         foreach (var cf in worksheet.Elements<ConditionalFormatting>())
         {
-            foreach (var range in (cf.SequenceOfReferences?.InnerText ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var region in ParseSqref(cf.SequenceOfReferences?.InnerText))
             {
-                var bounds = RangeRef.Parse(range);
+                if (!region.MovesAlong(rows)) continue;
+                var (range, bounds, _) = region;
                 CheckRectIntersection(AxisStart(bounds, rows), AxisEnd(bounds, rows), rows, insert, start, end,
                     $"условным форматированием '{range}'");
             }
@@ -294,9 +296,9 @@ public sealed partial class OpenXmlWorkbookService
 
         void ConsiderRegions(string? sqref)
         {
-            foreach (var region in (sqref ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var region in ParseSqref(sqref))
             {
-                ConsiderRef(region);
+                if (region.MovesAlong(rows)) Consider(AxisEnd(region.Bounds, rows));
             }
         }
 
@@ -373,7 +375,7 @@ public sealed partial class OpenXmlWorkbookService
 
         if (worst > limit)
         {
-            throw OfficeMcpException.InvalidData("вставка выходит за пределы листа Excel");
+            throw OfficeMcpException.InvalidData("вставка выходит за пределы листа Excel; проверьте границы в Live");
         }
     }
 
@@ -913,9 +915,14 @@ public sealed partial class OpenXmlWorkbookService
             }
 
             var kept = new List<string>();
-            foreach (var range in raw.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var region in ParseSqref(raw))
             {
-                var bounds = RangeRef.Parse(range);
+                if (!region.MovesAlong(rows))
+                {
+                    kept.Add(region.Text);
+                    continue;
+                }
+                var bounds = region.Bounds;
                 var os = AxisStart(bounds, rows);
                 var oe = AxisEnd(bounds, rows);
 
@@ -925,16 +932,7 @@ public sealed partial class OpenXmlWorkbookService
                 }
 
                 var shift = insert ? (os >= start ? count : 0) : (os > end ? -count : 0);
-                if (shift == 0)
-                {
-                    kept.Add(range);
-                    continue;
-                }
-
-                var shifted = rows
-                    ? new RangeRef(new CellRef(bounds.Start.Row + shift, bounds.Start.Column), new CellRef(bounds.End.Row + shift, bounds.End.Column))
-                    : new RangeRef(new CellRef(bounds.Start.Row, bounds.Start.Column + shift), new CellRef(bounds.End.Row, bounds.End.Column + shift));
-                kept.Add(shifted.Address);
+                kept.Add(region.Shift(rows, shift));
             }
 
             if (kept.Count == 0)

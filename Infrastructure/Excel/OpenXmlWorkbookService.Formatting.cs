@@ -463,34 +463,8 @@ public sealed partial class OpenXmlWorkbookService
         return null;
     }
 
-    private static bool SqrefIntersects(string? sqref, RangeRef bounds)
-    {
-        if (string.IsNullOrWhiteSpace(sqref))
-        {
-            return false;
-        }
-
-        foreach (var token in sqref.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-        {
-            RangeRef other;
-            try
-            {
-                other = RangeRef.Parse(token);
-            }
-            catch (OfficeMcpException)
-            {
-                continue;
-            }
-
-            if (other.Start.Row <= bounds.End.Row && bounds.Start.Row <= other.End.Row &&
-                other.Start.Column <= bounds.End.Column && bounds.Start.Column <= other.End.Column)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    private static bool SqrefIntersects(string? sqref, RangeRef bounds) =>
+        ParseSqref(sqref).Any(region => Overlaps(region.Bounds, bounds));
 
     private static string StripEquals(string formula) => formula.StartsWith('=') ? formula[1..] : formula;
 
