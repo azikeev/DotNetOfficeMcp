@@ -48,8 +48,10 @@ internal static class CellText
             return b;
         }
 
-        if (double.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var d))
+        if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
         {
+            if (!double.IsFinite(d))
+                throw OfficeMcpException.InvalidData("Для замены укажите конечное число.");
             return d;
         }
 

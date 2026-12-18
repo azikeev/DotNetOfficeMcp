@@ -58,6 +58,7 @@ public sealed partial class OpenXmlWorkbookService
                 }
             }
 
+            var changes = new WorkbookChanges();
             RangeRef? headerShiftBand = null;
             if (!hasHeader)
             {
@@ -66,7 +67,7 @@ public sealed partial class OpenXmlWorkbookService
                     throw OfficeMcpException.InvalidRange(range, "вставка строки заголовков выходит за пределы листа");
                 }
 
-                var sortEdits = CheckBandEdit(wsPart, rows: true, insert: true, start: bounds.Start.Row, count: 1);
+                var sortEdits = CheckBandEdit(wsPart, changes, rows: true, insert: true, start: bounds.Start.Row, count: 1);
                 headerShiftBand = AffectedBand(wsPart, rows: true, start: bounds.Start.Row, count: 1, insert: true);
                 ShiftCells(sheetData, rows: true, insert: true, start: bounds.Start.Row, count: 1);
                 ShiftMerges(worksheet, rows: true, insert: true, start: bounds.Start.Row, count: 1);
@@ -121,7 +122,6 @@ public sealed partial class OpenXmlWorkbookService
             tableParts.Count = (uint)tableParts.ChildElements.Count;
 
             worksheet.Save();
-            var changes = new WorkbookChanges();
             changes.AddRange(sheetLabel, bounds);
             if (headerShiftBand is { } headerBand)
             {
@@ -185,11 +185,12 @@ public sealed partial class OpenXmlWorkbookService
             }
 
             var newRowBounds = RangeRef.FromDimensions(new CellRef(targetRow, bounds.Start.Column), 1, columns.Length);
+            var changes = new WorkbookChanges();
             RangeRef? totalsShiftBand = null;
             if (hasTotals)
             {
                 // Make room above the totals row; the totals formula moves down intact and the table grows.
-                var sortEdits = CheckBandEdit(wsPart, rows: true, insert: true, start: bounds.End.Row, count: 1, growingTable: definition);
+                var sortEdits = CheckBandEdit(wsPart, changes, rows: true, insert: true, start: bounds.End.Row, count: 1, growingTable: definition);
                 totalsShiftBand = AffectedBand(wsPart, rows: true, start: bounds.End.Row, count: 1, insert: true);
                 ShiftCells(sheetData, rows: true, insert: true, start: bounds.End.Row, count: 1);
                 ShiftMerges(wsPart.Worksheet!, rows: true, insert: true, start: bounds.End.Row, count: 1);
@@ -230,7 +231,6 @@ public sealed partial class OpenXmlWorkbookService
             definition.Save();
             wsPart.Worksheet!.Save();
             var sheetName = SheetNameOf(doc, wsPart);
-            var changes = new WorkbookChanges();
             changes.AddRange(sheetName, newRowBounds);
             if (totalsShiftBand is { } totalsBand)
             {

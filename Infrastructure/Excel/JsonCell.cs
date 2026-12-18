@@ -15,7 +15,8 @@ public static class JsonCell
         JsonValueKind.String => element.GetString(),
         JsonValueKind.True => true,
         JsonValueKind.False => false,
-        JsonValueKind.Number => element.GetDouble(),
+        JsonValueKind.Number => element.TryGetDouble(out var number) && double.IsFinite(number)
+            ? number : throw OfficeMcpException.InvalidData("Укажите конечное число в допустимом диапазоне Excel."),
         _ => throw OfficeMcpException.InvalidData($"ячейка должна быть числом, строкой, булевым или null, получено {element.ValueKind}"),
     };
 

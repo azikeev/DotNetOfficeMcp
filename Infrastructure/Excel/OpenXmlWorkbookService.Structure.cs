@@ -25,6 +25,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var workbookPart = doc.WorkbookPart!;
+            EnsureWorkbookStructureEditable(workbookPart.Workbook!);
             var sheets = workbookPart.Workbook!.Descendants<Sheet>().ToList();
             var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
             var target = sheets[index];
@@ -35,7 +36,7 @@ public sealed partial class OpenXmlWorkbookService
                 throw OfficeMcpException.InvalidData("в книге должен остаться хотя бы один видимый лист");
             }
 
-            var part = workbookPart.GetPartById(target.Id!);
+            var part = ResolveSheetPart(workbookPart, target);
             var remaining = remainingSheets.Select(s => s.Name!.Value!).ToArray();
             var deletedName = target.Name!.Value!;
             var sheetOrderBeforeDelete = sheets.Select(s => s.Name!.Value!).ToList();
@@ -48,6 +49,7 @@ public sealed partial class OpenXmlWorkbookService
                     .Select(n => n!)
                     .ToList()
                 : new List<string>();
+            CheckVisualSources(workbookPart, deletedName, false, BandContext(workbookPart));
             target.Remove();
             workbookPart.DeletePart(part);
             RemapLocalNames(workbookPart, oldOrder: sheets, newOrder: remainingSheets);
@@ -69,6 +71,8 @@ public sealed partial class OpenXmlWorkbookService
     /// invalidation (R14-01).</summary>
     private static StaleSeeds RewriteDeletedSheetRefs(WorkbookPart workbookPart, string deletedName)
     {
+        RewriteLinks(workbookPart, deletedName);
+        RewriteChartSources(workbookPart, deletedName, "", true);
         var seeds = new StaleSeeds();
         var sheetNames = new Dictionary<WorksheetPart, string>();
         var currentSheets = workbookPart.Workbook!.Descendants<Sheet>().Select(s => s.Name!.Value!).ToList();
@@ -148,6 +152,7 @@ public sealed partial class OpenXmlWorkbookService
             changed |= RewriteFormulas(worksheet.Descendants<Formula2>(), deletedName, "", deleted: true);
             if (changed)
             {
+                EnsureSheetEditable(worksheetPart);
                 worksheet.Save();
             }
 
@@ -156,21 +161,11 @@ public sealed partial class OpenXmlWorkbookService
                 if (tablePart.Table is { } table &&
                     RewriteFormulas(table.Descendants<CalculatedColumnFormula>(), deletedName, "", deleted: true))
                 {
+                    EnsureSheetEditable(worksheetPart);
                     table.Save();
                 }
             }
 
-            if (worksheetPart.DrawingsPart is { } drawingsPart)
-            {
-                foreach (var chartPart in drawingsPart.ChartParts)
-                {
-                    if (chartPart.ChartSpace is { } chartSpace &&
-                        RewriteFormulas(chartSpace.Descendants<DocumentFormat.OpenXml.Drawing.Charts.Formula>(), deletedName, "", deleted: true))
-                    {
-                        chartSpace.Save();
-                    }
-                }
-            }
         }
 
         foreach (var name in workbookPart.Workbook!.Descendants<DefinedName>())
@@ -205,6 +200,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var workbookPart = doc.WorkbookPart!;
+            EnsureWorkbookStructureEditable(workbookPart.Workbook!);
             var sheets = workbookPart.Workbook!.Descendants<Sheet>().ToList();
             var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
             var oldName = sheets[index].Name!.Value!;
@@ -214,6 +210,9 @@ public sealed partial class OpenXmlWorkbookService
                 throw OfficeMcpException.InvalidData($"лист '{newName}' уже существует");
             }
 
+            CheckVisualSources(workbookPart, oldName, false, BandContext(workbookPart));
+            RewriteLinks(workbookPart, oldName, newName);
+            RewriteChartSources(workbookPart, oldName, newName, false);
             sheets[index].Name = newName;
             foreach (var worksheetPart in workbookPart.WorksheetParts)
             {
@@ -224,6 +223,7 @@ public sealed partial class OpenXmlWorkbookService
                 changed |= RewriteFormulas(worksheetPart.Worksheet.Descendants<Formula2>(), oldName, newName);
                 if (changed)
                 {
+                    EnsureSheetEditable(worksheetPart);
                     worksheetPart.Worksheet.Save();
                 }
 
@@ -232,21 +232,11 @@ public sealed partial class OpenXmlWorkbookService
                     if (tablePart.Table is { } table &&
                         RewriteFormulas(table.Descendants<CalculatedColumnFormula>(), oldName, newName))
                     {
+                        EnsureSheetEditable(worksheetPart);
                         table.Save();
                     }
                 }
 
-                if (worksheetPart.DrawingsPart is { } drawingsPart)
-                {
-                    foreach (var chartPart in drawingsPart.ChartParts)
-                    {
-                        if (chartPart.ChartSpace is { } chartSpace &&
-                            RewriteFormulas(chartSpace.Descendants<DocumentFormat.OpenXml.Drawing.Charts.Formula>(), oldName, newName))
-                        {
-                            chartSpace.Save();
-                        }
-                    }
-                }
             }
 
             foreach (var name in workbookPart.Workbook.Descendants<DefinedName>())
@@ -277,6 +267,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var workbookPart = doc.WorkbookPart!;
+            EnsureWorkbookStructureEditable(workbookPart.Workbook!);
             var sheetsElement = workbookPart.Workbook!.GetFirstChild<Sheets>()!;
             var sheets = sheetsElement.Elements<Sheet>().ToList();
             var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
@@ -323,6 +314,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var workbookPart = doc.WorkbookPart!;
+            EnsureWorkbookStructureEditable(workbookPart.Workbook!);
             var sheetsElement = workbookPart.Workbook!.GetFirstChild<Sheets>()!;
             var sheets = sheetsElement.Elements<Sheet>().ToList();
             var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
@@ -336,7 +328,7 @@ public sealed partial class OpenXmlWorkbookService
                 throw OfficeMcpException.InvalidData($"позиция должна быть от 1 до {sheets.Count + 1}");
             }
 
-            if (workbookPart.GetPartById(sheets[index].Id!) is not WorksheetPart sourcePart)
+            if (ResolveSheetPart(workbookPart, sheets[index]) is not WorksheetPart sourcePart)
             {
                 throw OfficeMcpException.InvalidData($"лист '{sheets[index].Name!.Value}' не является рабочим листом (копирование сетки недоступно)");
             }
@@ -465,6 +457,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(worksheetPart);
             var worksheet = worksheetPart.Worksheet!;
             var merges = worksheet.GetFirstChild<MergeCells>();
             if (merges is not null && merges.Elements<MergeCell>().Any(m => Overlaps(RangeRef.Parse(m.Reference!), bounds)))
@@ -517,6 +510,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(worksheetPart);
             var worksheet = worksheetPart.Worksheet!;
             var merges = worksheet.GetFirstChild<MergeCells>();
             var removed = new List<string>();
@@ -547,18 +541,23 @@ public sealed partial class OpenXmlWorkbookService
         });
     }
 
-    public string SetRows(string path, string sheet, int startRow, int count = 1, double? height = null, bool? hidden = null)
+    internal static void ValidateRowSettings(double? height, bool? hidden)
     {
-        var (start, end) = ValidateBand(startRow, count, CellRef.MaxRow);
         if (height is null && hidden is null)
         {
             throw OfficeMcpException.InvalidData("укажите height и/или hidden");
         }
 
-        if (height is not null and (<= 0 or > 409))
+        if (height is { } h && !(h > 0 && h <= 409))
         {
-            throw OfficeMcpException.InvalidData("высота строки должна быть от 0 до 409 пунктов");
+            throw OfficeMcpException.InvalidData("высота строки должна быть больше 0 и не более 409 пунктов");
         }
+    }
+
+    public string SetRows(string path, string sheet, int startRow, int count = 1, double? height = null, bool? hidden = null)
+    {
+        var (start, end) = ValidateBand(startRow, count, CellRef.MaxRow);
+        ValidateRowSettings(height, hidden);
 
         var full = paths.ValidateExistingFile(path);
         FileLock.EnsureNotLocked(full);
@@ -567,6 +566,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(worksheetPart);
             var worksheet = worksheetPart.Worksheet!;
             var sheetData = worksheet.GetFirstChild<SheetData>() ?? worksheet.AppendChild(new SheetData());
 
@@ -625,6 +625,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(worksheetPart);
             var worksheet = worksheetPart.Worksheet!;
             var columns = worksheet.GetFirstChild<Columns>();
             if (columns is null)
@@ -730,6 +731,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var workbookPart = doc.WorkbookPart!;
+            EnsureWorkbookStructureEditable(workbookPart.Workbook!);
             var sheets = workbookPart.Workbook!.Descendants<Sheet>().ToList();
             var index = FindSheetIndex(sheets, sheet, Path.GetFileName(full));
             var target = sheets[index];
@@ -814,11 +816,13 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(worksheetPart);
             var worksheet = worksheetPart.Worksheet!;
             var sheetData = worksheet.GetFirstChild<SheetData>();
 
             // R20-07: the sheet-limit check lives in CheckBandEdit so every entry point shares it.
-            var sortEdits = CheckBandEdit(worksheetPart, rows, insert, start, count);
+            var changes = new WorkbookChanges { Structural = true };
+            var sortEdits = CheckBandEdit(worksheetPart, changes, rows, insert, start, count);
             // R20-04: snapshot the shifted band before mutation so dependent caches are cleared.
             var band = AffectedBand(worksheetPart, rows, start, count, insert);
 
@@ -832,7 +836,6 @@ public sealed partial class OpenXmlWorkbookService
             ApplyBandEdit(worksheetPart, sortEdits, rows, insert, start, count);
 
             worksheet.Save();
-            var changes = new WorkbookChanges { Structural = true };
             if (band is { } affected)
             {
                 changes.AddRange(sheet, affected);

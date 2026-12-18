@@ -134,7 +134,7 @@ public sealed partial class ExcelLiveService
             {
                 // Validate every array match before writing anything. Excel can otherwise open
                 // a modal "cannot change part of an array" dialog after earlier edits succeeded.
-                var edits = new List<(ExcelWorksheet Sheet, string Address, string Text, bool Literal, FormulaMode Mode)>();
+                var edits = new List<(ExcelWorksheet Sheet, string Address, string Text, object? Content, bool Literal, FormulaMode Mode)>();
                 foreach (var ws in worksheets)
                 {
                     foreach (var address in FindAddresses(ws, find, inFormulas, matchCase, matchEntireCell))
@@ -163,7 +163,7 @@ public sealed partial class ExcelLiveService
                             }
                             if (edits.Count == MaxPreparedLiveEdits)
                                 throw OfficeMcpException.InvalidData($"Более {MaxPreparedLiveEdits} замен. Разделите операцию по листам.");
-                            edits.Add((ws, address, newText, literal, mode));
+                            edits.Add((ws, address, newText, literal ? newText : ToCellContent(newText), literal, mode));
                         }
                         finally
                         {
@@ -190,7 +190,9 @@ public sealed partial class ExcelLiveService
                         }
                         else
                         {
-                            cell.Value2 = ToCellContent(edit.Text);
+                            // Prevent Excel from auto-converting text such as "1,234" under the current locale.
+                            if (edit.Content is string text) cell.Formula = "'" + text;
+                            else cell.Value2 = edit.Content;
                         }
 
                         if (cells.Count < MaxFindResults) cells.Add($"{edit.Sheet.Name}!{edit.Address}");
@@ -395,6 +397,20 @@ public sealed partial class ExcelLiveService
     public Task<FilterResult> FilterAsync(string workbook, string sheet, string range, string? column = null, string? criteria1 = null, string? criteria2 = null, string op = "and", bool clear = false, CancellationToken cancellationToken = default)
     {
         var bounds = RangeRef.Parse(range);
+        var operatorValue = op?.ToLowerInvariant() switch
+        {
+            "or" => ExcelInterop.XlAutoFilterOperator.xlOr,
+            "and" => ExcelInterop.XlAutoFilterOperator.xlAnd,
+            _ => throw OfficeMcpException.InvalidData("оператор фильтра должен быть 'and' или 'or'"),
+        };
+        if (criteria1 is not null || criteria2 is not null)
+        {
+            if (string.IsNullOrWhiteSpace(column) || criteria1 is null || clear)
+                throw OfficeMcpException.InvalidData("укажите column и criteria1 без clear для применения фильтра");
+        }
+        var field = column is null ? 0 : CellRef.ParseColumn(column) - bounds.Start.Column + 1;
+        if (column is not null && (field < 1 || field > bounds.ColumnCount))
+            throw OfficeMcpException.InvalidData($"столбец фильтра '{column}' вне диапазона {bounds.Address}");
         return com.InvokeAsync(() =>
         {
             var wb = AcquireWorkbook(workbook);
@@ -404,7 +420,7 @@ public sealed partial class ExcelLiveService
             try
             {
                 ws = GetWorksheet(wb, sheet);
-                table = FindTable(ws, bounds);
+                table = FindTable(ws, bounds, requireExact: clear || criteria1 is not null);
                 if (clear)
                 {
                     if (table is not null)
@@ -421,45 +437,10 @@ public sealed partial class ExcelLiveService
                     return new FilterResult(sheet, false, false, null);
                 }
 
-                rng = ws.Range[bounds.Address];
-                if (column is not null && criteria1 is not null)
+                if (criteria1 is not null)
                 {
-                    var columnIndex = CellRef.ParseColumn(column);
-                    var field = columnIndex - bounds.Start.Column + 1;
-                    if (field < 1 || field > bounds.ColumnCount)
-                    {
-                        throw OfficeMcpException.InvalidData($"столбец фильтра '{column}' вне диапазона {bounds.Address}");
-                    }
-
-                    var operatorValue = string.Equals(op, "or", StringComparison.OrdinalIgnoreCase)
-                        ? ExcelInterop.XlAutoFilterOperator.xlOr
-                        : ExcelInterop.XlAutoFilterOperator.xlAnd;
-                    if (table is not null)
-                    {
-                        // A table owns its AutoFilter: Field counts from the table's own left edge
-                        // and the filter applies to the whole table even when the request names a part.
-                        ExcelRange? tableRange = null;
-                        try
-                        {
-                            tableRange = table.Range;
-                            var tb = RangeRef.Parse((string)tableRange.Address[false, false]);
-                            var tableField = columnIndex - tb.Start.Column + 1;
-                            if (tableField < 1 || tableField > tb.ColumnCount)
-                            {
-                                throw OfficeMcpException.InvalidData($"столбец фильтра '{column}' вне таблицы {tb.Address}");
-                            }
-
-                            tableRange.AutoFilter(tableField, criteria1, operatorValue, criteria2 ?? Type.Missing);
-                        }
-                        finally
-                        {
-                            ComRelease.Release(tableRange);
-                        }
-                    }
-                    else
-                    {
-                        rng.AutoFilter(field, criteria1, operatorValue, criteria2 ?? Type.Missing);
-                    }
+                    rng = table is null ? ws.Range[bounds.Address] : table.Range;
+                    rng.AutoFilter(field, criteria1, operatorValue, criteria2 ?? Type.Missing);
                 }
 
                 // No criteria and no clear: report the current status without mutating it.
@@ -614,14 +595,14 @@ public sealed partial class ExcelLiveService
 
     /// <summary>The table whose range overlaps the requested bounds (largest overlap wins);
     /// null when the range is not part of a table. Neighbouring tables are never matched.</summary>
-    private static ExcelInterop.ListObject? FindTable(ExcelWorksheet ws, RangeRef bounds)
+    private static ExcelInterop.ListObject? FindTable(ExcelWorksheet ws, RangeRef bounds, bool requireExact)
     {
         ExcelInterop.ListObjects? tables = null;
+        ExcelInterop.ListObject? best = null;
         try
         {
             tables = ws.ListObjects;
-            ExcelInterop.ListObject? best = null;
-            var bestOverlap = 0;
+            long bestOverlap = 0;
             for (var i = 1; i <= tables.Count; i++)
             {
                 var table = tables[i];
@@ -632,7 +613,9 @@ public sealed partial class ExcelLiveService
                     var tb = RangeRef.Parse((string)range.Address[false, false]);
                     var rows = Math.Min(tb.End.Row, bounds.End.Row) - Math.Max(tb.Start.Row, bounds.Start.Row) + 1;
                     var cols = Math.Min(tb.End.Column, bounds.End.Column) - Math.Max(tb.Start.Column, bounds.Start.Column) + 1;
-                    var overlap = rows > 0 && cols > 0 ? rows * cols : 0;
+                    var overlap = rows > 0 && cols > 0 ? (long)rows * cols : 0;
+                    if (requireExact && overlap > 0 && bounds.Address != tb.Address)
+                        throw OfficeMcpException.InvalidData($"для изменения фильтра укажите всю таблицу {tb.Address}");
                     if (overlap > bestOverlap)
                     {
                         ComRelease.Release(best);
@@ -648,6 +631,11 @@ public sealed partial class ExcelLiveService
             }
 
             return best;
+        }
+        catch
+        {
+            ComRelease.Release(best);
+            throw;
         }
         finally
         {

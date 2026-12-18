@@ -24,6 +24,7 @@ public sealed partial class ExcelLiveService
             var mutated = false;
             try
             {
+                CheckStructureEditable(wb);
                 EnsureNameFree(wb, name, exclude: null);
                 var names = SheetNames(wb);
                 // Validate before mutating so a bad position never leaves a stray sheet behind.
@@ -32,7 +33,7 @@ public sealed partial class ExcelLiveService
                 worksheets = wb.Worksheets;
                 last = GetWorksheet(wb, names[^1]);
                 // Rename immediately after Add so the localized default name never collides.
-                added = (ExcelWorksheet)worksheets.Add(After: last);
+                added = WithAlertsSuppressed(() => (ExcelWorksheet)worksheets.Add(After: last));
                 mutated = true;
                 added.Name = name;
                 if (position is { } pos)
@@ -102,6 +103,7 @@ public sealed partial class ExcelLiveService
             try
             {
                 ws = GetWorksheet(wb, sheet);
+                CheckStructureEditable(wb);
                 MoveWithin(wb, ws, sheet, position);
                 return SheetNames(wb);
             }
@@ -123,14 +125,18 @@ public sealed partial class ExcelLiveService
             {
                 OpenXmlWorkbookService.ValidateSheetName(newName);
                 ws = GetWorksheet(wb, sheet);
+                CheckStructureEditable(wb);
                 EnsureNameFree(wb, newName, exclude: null);
                 var names = SheetNames(wb);
                 // Validate position and name against all tabs before ws.Copy creates the clone.
                 CheckInsertPosition(position, names.Length);
                 last = GetWorksheet(wb, names[^1]);
-                ws.Copy(After: last);
+                WithAlertsSuppressed(() => ws.Copy(After: last));
                 mutated = true;
-                copy = (ExcelWorksheet)wb.ActiveSheet;
+                var after = SheetNames(wb);
+                if (after.Length != names.Length + 1 || !after.Take(names.Length).SequenceEqual(names))
+                    throw OfficeMcpException.InvalidData("Excel не подтвердил расположение копии листа");
+                copy = GetWorksheet(wb, after[^1]);
                 copy.Name = newName;
                 if (position is { } pos)
                 {
@@ -302,11 +308,12 @@ public sealed partial class ExcelLiveService
             }
         }, cancellationToken);
 
-    public Task<string> SetRowsAsync(string workbook, string sheet, int startRow, int count = 1, double? height = null, bool? hidden = null, CancellationToken cancellationToken = default) =>
-        com.InvokeAsync(() =>
+    public Task<string> SetRowsAsync(string workbook, string sheet, int startRow, int count = 1, double? height = null, bool? hidden = null, CancellationToken cancellationToken = default)
+    {
+        var (start, end) = ValidateBand(startRow, count, CellRef.MaxRow);
+        OpenXmlWorkbookService.ValidateRowSettings(height, hidden);
+        return com.InvokeAsync(() =>
         {
-            var (start, end) = ValidateBand(startRow, count, CellRef.MaxRow);
-            ValidateRowHeight(height);
             var wb = AcquireWorkbook(workbook);
             ExcelWorksheet? ws = null;
             ExcelRange? rng = null;
@@ -323,8 +330,8 @@ public sealed partial class ExcelLiveService
                 {
                     // Range.Hidden only works on a true EntireRow object (not ws.Range["5:5"]).
                     var entire = rng.EntireRow;
-                    entire.Hidden = hide;
-                    ComRelease.Release(entire);
+                    try { entire.Hidden = hide; }
+                    finally { ComRelease.Release(entire); }
                 }
 
                 return $"{start}:{end}";
@@ -334,6 +341,8 @@ public sealed partial class ExcelLiveService
                 ComRelease.Release(rng, ws, wb);
             }
         }, cancellationToken);
+
+    }
 
     public Task<string> SetColumnsAsync(string workbook, string sheet, string startColumn, int count = 1, double? width = null, bool? hidden = null, CancellationToken cancellationToken = default) =>
         com.InvokeAsync(() =>
@@ -436,14 +445,6 @@ public sealed partial class ExcelLiveService
 
     private static (int Start, int End) ValidateBand(int start, int count, int max) =>
         ExcelRangeLimits.Band(start, count, max);
-
-    private static void ValidateRowHeight(double? height)
-    {
-        if (height is not null and (<= 0 or > 409))
-        {
-            throw OfficeMcpException.InvalidData("высота строки должна быть от 0 до 409 пунктов");
-        }
-    }
 
     private static string[] SheetNames(ExcelWorkbook wb)
     {
@@ -548,8 +549,14 @@ public sealed partial class ExcelLiveService
         }
     }
 
+    private static void CheckStructureEditable(ExcelWorkbook wb)
+    {
+        if (wb.ProtectStructure)
+            throw OfficeMcpException.InvalidData("структура книги защищена");
+    }
+
     /// <summary>Moves a sheet to a final 1-based position within its workbook.</summary>
-    private static void MoveWithin(ExcelWorkbook wb, ExcelWorksheet ws, string sheet, int position)
+    private void MoveWithin(ExcelWorkbook wb, ExcelWorksheet ws, string sheet, int position)
     {
         var names = SheetNames(wb);
         if (position < 1 || position > names.Length)
@@ -569,14 +576,14 @@ public sealed partial class ExcelLiveService
             if (position == names.Length)
             {
                 anchor = GetWorksheet(wb, names[^1]);
-                ws.Move(After: anchor);
+                WithAlertsSuppressed(() => ws.Move(After: anchor));
             }
             else
             {
                 // When moving forward, the sheet currently at 'position' slides left, so aim one past it.
                 var anchorName = names[currentIndex < position ? position : position - 1];
                 anchor = GetWorksheet(wb, anchorName);
-                ws.Move(Before: anchor);
+                WithAlertsSuppressed(() => ws.Move(Before: anchor));
             }
         }
         finally

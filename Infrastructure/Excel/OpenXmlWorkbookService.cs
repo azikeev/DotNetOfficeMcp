@@ -96,8 +96,13 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
     {
         var full = paths.ValidateExistingFile(path);
         using var doc = OpenRead(full);
-        return doc.WorkbookPart!.Workbook!.Descendants<Sheet>()
-            .Select(s => s.Name!.Value!)
+        var book = doc.WorkbookPart!;
+        return book.Workbook!.Descendants<Sheet>()
+            .Select(s =>
+            {
+                ResolveSheetPart(book, s);
+                return s.Name!.Value!;
+            })
             .ToArray();
     }
 
@@ -117,6 +122,7 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
         {
             using var doc = OpenWrite(tmp);
             var workbookPart = doc.WorkbookPart!;
+            EnsureWorkbookStructureEditable(workbookPart.Workbook!);
             var sheetsElement = workbookPart.Workbook!.GetFirstChild<Sheets>()
                 ?? workbookPart.Workbook.AppendChild(new Sheets());
 
@@ -240,6 +246,7 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
         {
             using var doc = OpenWrite(tmp);
             var worksheetPart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(worksheetPart);
             EnsureArrayEditAllowed(worksheetPart, bounds);
             var sheetData = worksheetPart.Worksheet!.GetFirstChild<SheetData>();
             if (sheetData is null)
@@ -315,11 +322,12 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
         var sheet = workbookPart.Workbook!.Descendants<Sheet>()
             .FirstOrDefault(s => string.Equals(s.Name, sheetName, StringComparison.OrdinalIgnoreCase))
             ?? throw OfficeMcpException.SheetNotFound(sheetName, workbookLabel);
-        if (workbookPart.GetPartById(sheet.Id!) is not WorksheetPart worksheetPart)
+        if (ResolveSheetPart(workbookPart, sheet) is not WorksheetPart worksheetPart)
         {
             throw OfficeMcpException.InvalidData($"лист '{sheetName}' не является рабочим листом (сетка недоступна)");
         }
 
+        ValidateCellAddresses(worksheetPart);
         return worksheetPart;
     }
 
@@ -475,8 +483,13 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
 
         if (dataType == CellValues.SharedString)
         {
-            var item = sharedStrings?.ElementAt(int.Parse(text, CultureInfo.InvariantCulture));
-            return item is null ? text : ReadTextWithRuns(item);
+            if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var index)
+                || index < 0 || sharedStrings?.Elements<SharedStringItem>().ElementAtOrDefault(index) is not { } item)
+            {
+                throw OfficeMcpException.InvalidData(
+                    $"ячейка {cell.CellReference}: неверная ссылка '{text}' на sharedStrings.xml; восстановите книгу в Excel");
+            }
+            return ReadTextWithRuns(item);
         }
 
         if (dataType == CellValues.Boolean)
@@ -489,7 +502,11 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
             return text;
         }
 
-        return double.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var number) ? number : text;
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number))
+            return text;
+        if (!double.IsFinite(number))
+            throw OfficeMcpException.InvalidData($"Ячейка {cell.CellReference}: недопустимое числовое значение.");
+        return number;
     }
 
     /// <summary>Plain text of an InlineString or SharedStringItem: Text and Runs in order,
