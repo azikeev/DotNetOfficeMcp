@@ -9,7 +9,8 @@ public sealed record SheetSeed(string Name, JsonElement[][]? Data = null, string
 public sealed record CellData(object? Value, string? Formula);
 
 /// <summary>Rectangular block of cells read from a sheet.</summary>
-public sealed record RangeData(string Sheet, string? Range, CellData[][] Rows);
+public sealed record RangeData(string Sheet, string? Range, CellData[][] Rows,
+    string? RequestedRange = null, bool Truncated = false, string? NextRange = null);
 
 /// <summary>Open workbook description for live mode.</summary>
 public sealed record WorkbookInfo(string Name, string Path, string[] Sheets);

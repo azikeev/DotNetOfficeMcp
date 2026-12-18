@@ -19,6 +19,14 @@ internal sealed record SheetChangeResult(string Path, string[] Sheets);
 /// </summary>
 public sealed partial class OpenXmlWorkbookService(PathGuard paths)
 {
+    private readonly int _maxReadCells = ExcelRangeLimits.MaxReadCells;
+
+    internal OpenXmlWorkbookService(PathGuard paths, int maxReadCells) : this(paths)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReadCells);
+        _maxReadCells = maxReadCells;
+    }
+
     public string CreateWorkbook(string path, IReadOnlyList<SheetSeed>? sheets = null) =>
         CreateWorkbookWithSheets(path, sheets).Path;
 
@@ -186,6 +194,9 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
             bounds = RangeRef.Parse(range);
         }
 
+        var requested = bounds.Address;
+        (bounds, var next) = ExcelRangeLimits.ReadPage(bounds, _maxReadCells, live: false);
+
         var cells = sheetData.Elements<Row>()
             .SelectMany(r => r.Elements<Cell>())
             .Where(c => c.CellReference is not null)
@@ -212,7 +223,7 @@ public sealed partial class OpenXmlWorkbookService(PathGuard paths)
             }
         }
 
-        return new RangeData(sheet, bounds.Address, rows);
+        return new RangeData(sheet, bounds.Address, rows, requested, next != null, next);
     }
 
     public string WriteRange(string path, string sheet, string startCell, System.Text.Json.JsonElement[][] values)
