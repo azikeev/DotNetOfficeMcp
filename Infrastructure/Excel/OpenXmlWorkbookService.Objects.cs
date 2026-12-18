@@ -46,6 +46,17 @@ public sealed partial class OpenXmlWorkbookService
                 }
             }
 
+            // Before inserting a header, bounds describes exactly the original data.
+            ArrayIndex.Build(wsPart).EnsureVacant(bounds);
+            foreach (var merge in worksheet.Descendants<MergeCell>())
+            {
+                if (merge.Reference?.Value is { } reference && Overlaps(bounds, RangeRef.Parse(reference)))
+                {
+                    throw OfficeMcpException.InvalidData(
+                        $"таблица пересекает объединение {reference}; разъедините ячейки или используйте Live-режим");
+                }
+            }
+
             RangeRef? headerShiftBand = null;
             if (!hasHeader)
             {
@@ -71,7 +82,6 @@ public sealed partial class OpenXmlWorkbookService
 
             var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
             var headers = ReadTableHeaders(sheetData, sharedStrings, bounds, hasHeader);
-            ArrayIndex.Build(wsPart).EnsureVacant(RangeRef.FromDimensions(bounds.Start, 1, headers.Length));
             for (var c = 0; c < headers.Length; c++)
             {
                 var cellRef = new CellRef(bounds.Start.Row, bounds.Start.Column + c);
@@ -556,6 +566,12 @@ public sealed partial class OpenXmlWorkbookService
             if (hasHeader)
             {
                 var cell = FindCell(sheetData, new CellRef(bounds.Start.Row, bounds.Start.Column + c));
+                if (cell?.CellFormula is not null)
+                {
+                    throw OfficeMcpException.InvalidData(
+                        $"заголовок {cell.CellReference} содержит формулу; передайте hasHeader=false или используйте Live-режим");
+                }
+
                 header = cell is null ? string.Empty : Convert.ToString(ReadValue(cell, sharedStrings), CultureInfo.InvariantCulture) ?? string.Empty;
             }
 
