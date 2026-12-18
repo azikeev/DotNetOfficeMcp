@@ -34,6 +34,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var wsPart = GetWorksheetPart(doc, sheet, path);
+            EnsureSheetEditable(wsPart);
             var worksheet = wsPart.Worksheet!;
             var sheetData = EnsureSheetData(wsPart);
             var sheetLabel = SheetNameOf(doc, wsPart);
@@ -167,6 +168,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var (wsPart, tablePart, definition) = FindTable(doc, table);
+            EnsureSheetEditable(wsPart);
             var columns = definition.TableColumns!.Elements<TableColumn>().ToArray();
             if (values is not null && values.Length != columns.Length)
             {
@@ -248,6 +250,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var wsPart = GetWorksheetPart(doc, sheet, path);
+            EnsureSheetEditable(wsPart);
             var worksheet = wsPart.Worksheet!;
             var commentsPart = wsPart.WorksheetCommentsPart;
 
@@ -393,6 +396,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var wsPart = GetWorksheetPart(doc, sheet, path);
+            EnsureSheetEditable(wsPart);
             var worksheet = wsPart.Worksheet!;
             var sheetData = EnsureSheetData(wsPart);
 

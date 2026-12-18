@@ -536,6 +536,7 @@ public sealed partial class OpenXmlWorkbookService
 
         foreach (var part in dirty)
         {
+            EnsureSheetEditable(part);
             part.Worksheet!.Save();
         }
 

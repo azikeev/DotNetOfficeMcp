@@ -26,6 +26,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(part);
             var sheetData = EnsureSheetData(part);
             var editor = new StylesheetEditor(doc.WorkbookPart!);
             ForEachCell(sheetData, bounds, cell => cell.StyleIndex = editor.ApplyNumberFormat(cell.StyleIndex?.Value, format));
@@ -44,6 +45,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(part);
             var sheetData = EnsureSheetData(part);
             var editor = new StylesheetEditor(doc.WorkbookPart!);
             ForEachCell(sheetData, bounds, cell => cell.StyleIndex = editor.ApplyFormat(cell.StyleIndex?.Value, spec));
@@ -61,6 +63,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(part);
             var worksheet = part.Worksheet!;
             var type = spec.Type?.ToLowerInvariant();
 
@@ -93,6 +96,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(part);
             var worksheet = part.Worksheet!;
             var type = spec.Type?.ToLowerInvariant();
 
