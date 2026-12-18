@@ -102,7 +102,7 @@ public sealed partial class ExcelLiveTools
         CancellationToken cancellationToken = default) =>
         new { charts = await live.ListChartsAsync(workbook, sheet, cancellationToken) };
 
-    [McpServerTool(Name = "excel_live_export_chart", Destructive = false, Idempotent = false)]
+    [McpServerTool(Name = "excel_live_export_chart", Destructive = true, Idempotent = false)]
     [Description("Export a chart of a workbook open in Excel to an image file. format: png (default), jpg or gif; " +
                  "the file extension must match. Fails if the target file exists. Returns the exported file path.")]
     public async Task<object> ExportChart(
@@ -146,7 +146,7 @@ public sealed partial class ExcelLiveTools
         CancellationToken cancellationToken = default) =>
         await live.CreatePivotAsync(workbook, sourceSheet, sourceRange, destSheet, destCell, name, rows, columns, values, filters, cancellationToken);
 
-    [McpServerTool(Name = "excel_live_refresh_pivot", Destructive = false, Idempotent = true)]
+    [McpServerTool(Name = "excel_live_refresh_pivot", Destructive = true, Idempotent = true)]
     [Description("Refresh one pivot table by name, or all pivot tables of a workbook open in Excel, picking up " +
                  "source data changes. Returns the number of refreshed pivots.")]
     public async Task<object> RefreshPivot(

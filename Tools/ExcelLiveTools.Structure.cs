@@ -118,13 +118,13 @@ public sealed partial class ExcelLiveTools
         live.UnmergeCellsAsync(workbook, sheet, range, cancellationToken);
 
     [McpServerTool(Name = "excel_live_set_rows", Idempotent = true)]
-    [Description("Set row height (points, 0-409) and/or hidden state for a band of rows in a workbook open in Excel.")]
+    [Description("Set row height (points, 0 < height <= 409) and/or hidden state for a band of rows in a workbook open in Excel.")]
     public Task<string> SetRows(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Worksheet name")] string sheet,
         [Description("1-based first row")] int startRow,
         [Description("Number of rows (default 1)")] int count = 1,
-        [Description("Row height in points (0-409); omit to leave unchanged")] double? height = null,
+        [Description("Row height in points (0 < height <= 409); omit to leave unchanged")] double? height = null,
         [Description("Hide (true) or show (false) the rows; omit to leave unchanged")] bool? hidden = null,
         CancellationToken cancellationToken = default) =>
         live.SetRowsAsync(workbook, sheet, startRow, count, height, hidden, cancellationToken);

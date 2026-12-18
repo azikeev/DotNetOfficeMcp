@@ -27,7 +27,7 @@ public sealed partial class ExcelLiveTools
                  "constants; 'values' matches displayed values and rewrites matched cells as constants. find is " +
                  "matched literally (*, ? and ~ are not wildcards). An explicit whole-cell replacement starting " +
                  "with '=' becomes a formula; a partial edit of a text constant stays text. Returns the replaced " +
-                 "count and cells.")]
+                 "count and up to 1000 addresses. More than 10000 prepared edits are rejected before writing.")]
     public Task<ReplaceResult> Replace(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Text to find")] string find,
@@ -92,7 +92,7 @@ public sealed partial class ExcelLiveTools
     [McpServerTool(Name = "excel_live_filter", Destructive = true, Idempotent = false)]
     [Description("Apply or clear an AutoFilter on a range or table (ListObject) in a workbook open in Excel. Provide column+criteria1 to filter " +
                  "(criteria1 like '>5', 'apple', '*text*'; optional criteria2 with op='and'/'or'). Omit criteria to " +
-                 "report the current status; clear=true removes the filter (for a table, only the table matching the range). Returns {autoFilter, filtered, range}.")]
+                 "report the current status; clear=true removes the filter (table changes require the exact table range). Returns {autoFilter, filtered, range}.")]
     public Task<FilterResult> Filter(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Worksheet")] string sheet,

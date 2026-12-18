@@ -125,7 +125,7 @@ public sealed partial class ExcelLiveService
 
     public Task<string> ExportChartAsync(string workbook, string name, string path, string format = "png", CancellationToken cancellationToken = default)
     {
-        var fmt = format.ToLowerInvariant();
+        var fmt = format?.ToLowerInvariant();
         var extension = Path.GetExtension(path).ToLowerInvariant();
         var valid = fmt switch
         {
@@ -379,7 +379,7 @@ public sealed partial class ExcelLiveService
             }
         }, cancellationToken);
 
-    private static ExcelInterop.XlChartType ParseChartType(string type) => type.ToLowerInvariant() switch
+    private static ExcelInterop.XlChartType ParseChartType(string type) => type?.ToLowerInvariant() switch
     {
         "column" => ExcelInterop.XlChartType.xlColumnClustered,
         "column_stacked" => ExcelInterop.XlChartType.xlColumnStacked,
@@ -421,7 +421,7 @@ public sealed partial class ExcelLiveService
         }
     }
 
-    private static ExcelInterop.XlConsolidationFunction ParseAggregation(string function) => function.ToLowerInvariant() switch
+    private static ExcelInterop.XlConsolidationFunction ParseAggregation(string function) => function?.ToLowerInvariant() switch
     {
         "sum" => ExcelInterop.XlConsolidationFunction.xlSum,
         "count" => ExcelInterop.XlConsolidationFunction.xlCount,

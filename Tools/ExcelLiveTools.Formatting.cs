@@ -9,7 +9,7 @@ public sealed partial class ExcelLiveTools
 {
     [McpServerTool(Name = "excel_live_set_number_format", Destructive = true, Idempotent = true)]
     [Description("Set the number format of a range in a workbook open in Excel using a locale-independent format code " +
-                 "(e.g. '0.00', '#,##0', '0%', 'yyyy-mm-dd', '@'). Works on whole columns. Returns the range.")]
+                 "(e.g. '0.00', '#,##0', '0%', 'yyyy-mm-dd', '@'). For a whole column use A1:A1048576. Returns the range.")]
     public async Task<object> SetNumberFormat(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Worksheet")] string sheet,
@@ -22,7 +22,7 @@ public sealed partial class ExcelLiveTools
     [Description("Set cell formatting of a range in a workbook open in Excel. Only the provided attributes change; " +
                  "others are preserved. Colors are '#RRGGBB'. horizontal: general/left/center/right/justify/fill; " +
                  "vertical: top/center/bottom/justify; borderStyle: none/thin/medium/thick/dashed/dotted/double/hair " +
-                 "(applied to the range's borders). Works on whole columns. Returns the range.")]
+                 "(applied to the range's borders). For a whole column use A1:A1048576. Returns the range.")]
     public async Task<object> SetFormat(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Worksheet")] string sheet,

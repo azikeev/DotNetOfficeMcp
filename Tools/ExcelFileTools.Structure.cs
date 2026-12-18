@@ -93,7 +93,7 @@ public sealed partial class ExcelFileTools
         [Description("Number of columns to delete (default 1)")] int count = 1) =>
         new { path, sheet, deletedColumns = workbooks.DeleteColumns(path, sheet, startColumn, count) };
 
-    [McpServerTool(Name = "excel_file_merge_cells", Destructive = true, Idempotent = true)]
+    [McpServerTool(Name = "excel_file_merge_cells", Destructive = true, Idempotent = false)]
     [Description("Merge a rectangular A1 range into one cell in an .xlsx file on disk. " +
                  "Only the top-left value is kept (like Excel). Fails on overlap with an existing merge.")]
     public object MergeCells(
@@ -111,13 +111,13 @@ public sealed partial class ExcelFileTools
         workbooks.UnmergeCells(path, sheet, range);
 
     [McpServerTool(Name = "excel_file_set_rows", Idempotent = true)]
-    [Description("Set row height (points, 0-409) and/or hidden state for a band of rows in an .xlsx file on disk.")]
+    [Description("Set row height (points, 0 < height <= 409) and/or hidden state for a band of rows in an .xlsx file on disk.")]
     public object SetRows(
         [Description("Path of the .xlsx file")] string path,
         [Description("Worksheet name")] string sheet,
         [Description("1-based first row")] int startRow,
         [Description("Number of rows (default 1)")] int count = 1,
-        [Description("Row height in points (0-409); omit to leave unchanged")] double? height = null,
+        [Description("Row height in points (0 < height <= 409); omit to leave unchanged")] double? height = null,
         [Description("Hide (true) or show (false) the rows; omit to leave unchanged")] bool? hidden = null) =>
         new { path, sheet, rows = workbooks.SetRows(path, sheet, startRow, count, height, hidden) };
 

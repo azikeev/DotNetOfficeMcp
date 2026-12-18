@@ -10,7 +10,7 @@ public sealed partial class ExcelFileTools
     [McpServerTool(Name = "excel_file_set_number_format", Destructive = true, Idempotent = true)]
     [Description("Set the number format of a range in an .xlsx file on disk using an Excel format code " +
                  "(e.g. '0.00', '#,##0', '0%', 'yyyy-mm-dd', '@'). Built-in codes map to built-in ids; custom " +
-                 "codes get ids >= 164. Materializes cells (max 100000); use live mode for whole columns. Returns the range.")]
+                 "codes get ids >= 164. Materializes cells (max 100000); use live mode with A1:A1048576 for a whole column. Returns the range.")]
     public object SetNumberFormat(
         [Description("Path of the .xlsx file")] string path,
         [Description("Worksheet")] string sheet,
