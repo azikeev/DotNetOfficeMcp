@@ -22,6 +22,13 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
     private ExcelApplication? _app;
     private bool _launchedByUs;
 
+    internal int? GetOwnedProcessId()
+    {
+        if (!_launchedByUs || _app is null) return null;
+        var pid = OfficeAppHealth.TryGetProcessId(_app.Hwnd);
+        return pid > 0 ? pid : null;
+    }
+
     public static bool IsExcelInstalled => Type.GetTypeFromProgID("Excel.Application") is not null;
 
     /// <summary>Returns the already-running Excel (or the one we manage), without launching.</summary>
@@ -141,7 +148,7 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
         com.InvokeAsync(QuitIfIdle, cancellationToken);
 
     internal void WarnCleanup(Exception ex) =>
-        logger.LogWarning(ex, "Ошибка очистки после закрытия книги Excel.");
+        logger.LogWarning(ex, "Ошибка очистки после операции Excel.");
 
     internal void QuitIfIdle() => QuitIfIdleCore(disposing: false);
 

@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using OfficeDotNetMCP.Infrastructure.Com;
 using OfficeDotNetMCP.Infrastructure.Io;
@@ -15,8 +17,43 @@ namespace OfficeDotNetMCP.Infrastructure.Excel;
 /// and shown to the user immediately. Every COM call runs on the STA dispatcher and every
 /// acquired RCW is released before returning (releasing an RCW does not close the workbook).
 /// </summary>
-public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager apps, PathGuard paths)
+public sealed partial class ExcelLiveService(ComDispatcher dispatcher, ExcelAppManager apps, PathGuard paths)
 {
+    private readonly ExcelDispatcher com = new(dispatcher);
+
+    // Keep exception translation on the Excel side of the shared STA queue.
+    private sealed class ExcelDispatcher(ComDispatcher sta)
+    {
+        internal Task InvokeAsync(Action action, CancellationToken token, [CallerMemberName] string operation = "") =>
+            InvokeAsync<object?>(() => { action(); return null; }, token, operation);
+
+        internal Task<T> InvokeAsync<T>(Func<T> action, CancellationToken token, [CallerMemberName] string operation = "") =>
+            sta.InvokeAsync(() =>
+            {
+                try { return action(); }
+                catch (Exception ex) when (ex is COMException or InvalidComObjectException)
+                {
+                    throw MapComError(ex, operation);
+                }
+            }, token);
+    }
+
+    internal static OfficeMcpException MapComError(Exception ex, string operation)
+    {
+        var reason = OfficeAppHealth.IsBusyConnection(ex) ? OfficeMcpException.Busy("Excel")
+            : OfficeAppHealth.IsDeadConnection(ex) ? OfficeMcpException.ExcelNotRunning() : null;
+        return new OfficeMcpException(reason?.Code ?? OfficeErrorCode.ComCallFailed,
+            $"{operation} (HRESULT 0x{ex.HResult:X8}): {reason?.Message ?? ex.Message}", innerException: ex);
+    }
+
+    private readonly int _maxReadCells = ExcelRangeLimits.MaxReadCells;
+
+    internal ExcelLiveService(ComDispatcher com, ExcelAppManager apps, PathGuard paths, int maxReadCells) : this(com, apps, paths)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReadCells);
+        _maxReadCells = maxReadCells;
+    }
+
     public Task<WorkbookInfo[]> ListWorkbooksAsync(CancellationToken cancellationToken = default) =>
         com.InvokeAsync(() =>
         {
@@ -59,10 +96,35 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
             var app = apps.GetOrCreateApplication();
             var workbooks = app.Workbooks;
             ExcelWorkbook? workbook = null;
+            var openedHere = false;
             try
             {
-                workbook = FindWorkbook(workbooks, full) ?? workbooks.Open(full);
+                workbook = FindWorkbook(workbooks, full);
+                if (workbook is not null) return DescribeWorkbook(workbook);
+
+                FileLock.EnsureNotLocked(full);
+                var existing = FindWorkbook(workbooks, Path.GetFileName(full));
+                if (existing is not null)
+                {
+                    ComRelease.Release(existing);
+                    throw OfficeMcpException.InvalidData("книга с таким именем уже открыта");
+                }
+                workbook = WithAlertsSuppressed(() => workbooks.Open(full, UpdateLinks: 0, ReadOnly: false,
+                    Password: "", WriteResPassword: "", IgnoreReadOnlyRecommended: true, Notify: false,
+                    AddToMru: false, CorruptLoad: Microsoft.Office.Interop.Excel.XlCorruptLoad.xlNormalLoad));
+                openedHere = true;
+                if (workbook.ReadOnly || !string.Equals(workbook.FullName, full, StringComparison.OrdinalIgnoreCase))
+                    throw OfficeMcpException.InvalidData("Excel не открыл исходную книгу для записи");
                 return DescribeWorkbook(workbook);
+            }
+            catch
+            {
+                if (openedHere)
+                {
+                    try { WithAlertsSuppressed(() => workbook!.Close(SaveChanges: false)); }
+                    catch (Exception ex) { apps.WarnCleanup(ex); }
+                }
+                throw;
             }
             finally
             {
@@ -118,7 +180,7 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
             ExcelWorkbook? wb = null;
             try
             {
-                wb = workbooks.Add(XlWBATemplate.xlWBATWorksheet);
+                wb = WithAlertsSuppressed(() => workbooks.Add(XlWBATemplate.xlWBATWorksheet));
                 try
                 {
                     var worksheets = wb.Worksheets;
@@ -131,7 +193,7 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
                             for (var k = 1; k < seeds.Count; k++)
                             {
                                 // Rename immediately after Add so default names never collide with seeds.
-                                var added = (ExcelWorksheet)worksheets.Add(After: current);
+                                var added = WithAlertsSuppressed(() => (ExcelWorksheet)worksheets.Add(After: current));
                                 ComRelease.Release(current);
                                 current = added;
                                 current.Name = seeds[k].Name;
@@ -182,7 +244,7 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
                     // initialization step fails.
                     try
                     {
-                        wb.Close(SaveChanges: false);
+                        WithAlertsSuppressed(() => wb.Close(SaveChanges: false));
                     }
                     catch (System.Runtime.InteropServices.COMException)
                     {
@@ -197,8 +259,10 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
         }, cancellationToken);
     }
 
-    public Task<RangeData> ReadRangeAsync(string workbook, string sheet, string? range = null, CancellationToken cancellationToken = default) =>
-        com.InvokeAsync(() =>
+    public Task<RangeData> ReadRangeAsync(string workbook, string sheet, string? range = null, CancellationToken cancellationToken = default)
+    {
+        RangeRef? requested = range is null ? null : RangeRef.Parse(range);
+        return com.InvokeAsync(() =>
         {
             var wb = AcquireWorkbook(workbook);
             ExcelWorksheet? ws = null;
@@ -206,10 +270,17 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
             try
             {
                 ws = GetWorksheet(wb, sheet);
-                rng = range is null ? ws.UsedRange : ws.Range[range];
+                if (requested is null)
+                {
+                    var used = ws.UsedRange;
+                    try { requested = RangeRef.Parse((string)used.Address[false, false]); }
+                    finally { ComRelease.Release(used); }
+                }
 
-                var rows = rng.Rows.Count;
-                var columns = rng.Columns.Count;
+                var (page, next) = ExcelRangeLimits.ReadPage(requested.Value, _maxReadCells, live: true);
+                rng = ws.Range[page.Address];
+                var rows = page.RowCount;
+                var columns = page.ColumnCount;
                 var values = ToGrid(rng.Value2, rows, columns);
                 var formulas = ToGrid(rng.Formula, rows, columns);
                 // Literal text can start with '='; HasFormula is true/false for a uniform
@@ -250,13 +321,14 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
                     }
                 }
 
-                return new RangeData(sheet, address, data);
+                return new RangeData(sheet, address, data, requested.Value.Address, next != null, next);
             }
             finally
             {
                 ComRelease.Release(rng, ws, wb);
             }
         }, cancellationToken);
+    }
 
     public Task<string> WriteRangeAsync(string workbook, string sheet, string startCell, JsonElement[][] values, bool formula2 = false, CancellationToken cancellationToken = default)
     {
@@ -319,12 +391,7 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
                     return;
                 }
 
-                if (string.IsNullOrEmpty(wb.Path))
-                {
-                    throw OfficeMcpException.WorkbookNeverSaved(wb.Name);
-                }
-
-                wb.Save();
+                SaveInPlace(wb);
             }
             finally
             {
@@ -371,12 +438,24 @@ public sealed partial class ExcelLiveService(ComDispatcher com, ExcelAppManager 
         }
     }
 
+    private void SaveInPlace(ExcelWorkbook wb)
+    {
+        if (string.IsNullOrEmpty(wb.Path)) throw OfficeMcpException.WorkbookNeverSaved(wb.Name);
+        if (wb.ReadOnly) throw OfficeMcpException.InvalidData("книга доступна только для чтения");
+        WithAlertsSuppressed(() => wb.Save());
+        if (!wb.Saved) throw OfficeMcpException.InvalidData("Excel не подтвердил сохранение книги");
+    }
+
     public Task CloseWorkbookAsync(string workbook, bool saveChanges = false, CancellationToken cancellationToken = default) =>
         com.InvokeAsync(() =>
         {
             var wb = AcquireWorkbook(workbook);
             OfficeClose.CloseAndCleanup(
-                () => wb.Close(SaveChanges: saveChanges),
+                () =>
+                {
+                    if (saveChanges) SaveInPlace(wb);
+                    WithAlertsSuppressed(() => wb.Close(SaveChanges: false));
+                },
                 () =>
                 {
                     ComRelease.Release(wb);
