@@ -14,6 +14,7 @@ namespace OfficeDotNetMCP.Infrastructure.Excel;
 public sealed partial class ExcelLiveService
 {
     private const int MaxFindResults = 1000;
+    internal const int MaxPreparedLiveEdits = 10_000;
 
     public Task<FindResult> FindAsync(string workbook, string? sheet, string query, string lookIn = "values", bool matchCase = false, bool matchEntireCell = false, CancellationToken cancellationToken = default)
     {
@@ -32,8 +33,9 @@ public sealed partial class ExcelLiveService
                 var matches = new List<FindMatch>();
                 foreach (var ws in worksheets)
                 {
-                    foreach (var address in FindAddresses(ws, query, inFormulas, matchCase, matchEntireCell))
+                    foreach (var address in FindAddresses(ws, query, inFormulas, matchCase, matchEntireCell, MaxFindResults + 1 - matches.Count))
                     {
+                        if (matches.Count == MaxFindResults) return new FindResult(matches.ToArray(), true);
                         ExcelRange? cell = null;
                         try
                         {
@@ -41,10 +43,6 @@ public sealed partial class ExcelLiveService
                             var value = ConvertScalar(cell.Value2);
                             var formula = cell.HasFormula is true ? cell.Formula as string : null;
                             matches.Add(new FindMatch(ws.Name, address, value, formula));
-                            if (matches.Count >= MaxFindResults)
-                            {
-                                return new FindResult(matches.ToArray(), true);
-                            }
                         }
                         finally
                         {
@@ -163,6 +161,8 @@ public sealed partial class ExcelLiveService
                                 throw OfficeMcpException.InvalidData(
                                     $"ячейка {address}: формула массива превышает предел FormulaArray в 255 символов");
                             }
+                            if (edits.Count == MaxPreparedLiveEdits)
+                                throw OfficeMcpException.InvalidData($"Более {MaxPreparedLiveEdits} замен. Разделите операцию по листам.");
                             edits.Add((ws, address, newText, literal, mode));
                         }
                         finally
@@ -262,9 +262,9 @@ public sealed partial class ExcelLiveService
             ExcelWorksheet? destWs = null;
             ExcelRange? src = null;
             ExcelRange? dest = null;
-            var separateDest = destSheet is not null;
+            var separateDest = destSheet is not null && !string.Equals(sheet, destSheet, StringComparison.OrdinalIgnoreCase);
             var copied = false;
-            try
+            RunPaste(() =>
             {
                 ws = GetWorksheet(wb, sheet);
                 destWs = separateDest ? GetWorksheet(wb, destSheet!) : ws;
@@ -273,9 +273,7 @@ public sealed partial class ExcelLiveService
                 src.Copy();
                 copied = true;
                 dest.PasteSpecial(pasteType, ExcelInterop.XlPasteSpecialOperation.xlPasteSpecialOperationNone, false, transpose);
-                return destBounds.Address;
-            }
-            finally
+            }, () =>
             {
                 // Clear the marching-ants clipboard even if PasteSpecial failed after Copy.
                 if (copied)
@@ -287,15 +285,18 @@ public sealed partial class ExcelLiveService
                     }
                 }
 
-                ComRelease.Release(dest, src);
-                if (separateDest)
-                {
-                    ComRelease.Release(destWs);
-                }
-
-                ComRelease.Release(ws, wb);
-            }
+            }, () => ComRelease.Release(dest, src, separateDest ? destWs : null, ws, wb), apps.WarnCleanup);
+            return destBounds.Address;
         }, cancellationToken);
+    }
+
+    internal static void RunPaste(Action paste, Action reset, Action release, Action<Exception> warn)
+    {
+        OfficeClose.CloseAndCleanup(paste, () =>
+        {
+            try { reset(); }
+            finally { release(); }
+        }, warn);
     }
 
     public Task<string> ClearRangeAsync(string workbook, string sheet, string range, string mode = "contents", CancellationToken cancellationToken = default)
@@ -514,12 +515,11 @@ public sealed partial class ExcelLiveService
     }
 
     /// <summary>Collects matching cell addresses via Find/FindNext, stopping when the search wraps around.</summary>
-    private static List<string> FindAddresses(ExcelWorksheet ws, string query, bool inFormulas, bool matchCase, bool whole)
+    private static IEnumerable<string> FindAddresses(ExcelWorksheet ws, string query, bool inFormulas, bool matchCase, bool whole, int? limit = null)
     {
         // Literal search like File mode: Excel Find treats * and ? as wildcards and ~ as
         // the escape character, so escape all three (tilde first).
         var literalQuery = query.Replace("~", "~~").Replace("*", "~*").Replace("?", "~?");
-        var result = new List<string>();
         ExcelRange? used = null;
         ExcelRange? last = null;
         ExcelRange? found = null;
@@ -528,7 +528,7 @@ public sealed partial class ExcelLiveService
             used = ws.UsedRange;
             // Find starts AFTER the After cell: anchoring it to the last cell makes the
             // search begin at the top-left, so addresses come in File-mode row order.
-            last = (ExcelRange)used.Cells[used.Cells.Count];
+            last = ws.Range[RangeRef.Parse((string)used.Address[false, false]).End.Address];
             found = used.Find(literalQuery,
                 After: last,
                 LookIn: inFormulas ? ExcelInterop.XlFindLookIn.xlFormulas : ExcelInterop.XlFindLookIn.xlValues,
@@ -536,32 +536,25 @@ public sealed partial class ExcelLiveService
                 SearchOrder: ExcelInterop.XlSearchOrder.xlByRows,
                 SearchDirection: ExcelInterop.XlSearchDirection.xlNext,
                 MatchCase: matchCase);
-            if (found is null)
-            {
-                return result;
-            }
-
+            if (found is null) yield break;
             var first = (string)found.Address[false, false];
-            var guard = 0;
+            long count = 0;
             while (found is not null)
             {
-                result.Add((string)found.Address[false, false]);
+                yield return (string)found.Address[false, false];
+                if (++count == limit) yield break;
                 var next = used.FindNext(found);
                 ComRelease.Release(found);
                 found = next;
-                if (found is not null && ((string)found.Address[false, false] == first || ++guard > 1_000_000))
-                {
-                    ComRelease.Release(found);
-                    found = null;
-                }
+                if (found is null || (string)found.Address[false, false] == first) yield break;
+                if (count >= 1_000_000)
+                    throw OfficeMcpException.InvalidData("Не удалось завершить поиск. Уточните условие.");
             }
         }
         finally
         {
             ComRelease.Release(found, last, used);
         }
-
-        return result;
     }
 
     private static FilterResult DescribeFilter(ExcelWorksheet ws, string sheet, ExcelInterop.ListObject? table)

@@ -166,87 +166,9 @@ public sealed partial class ExcelLiveService
         }, cancellationToken);
     }
 
-    public Task<FormulaCell[]> GetFormulasAsync(string workbook, string? sheet = null, CancellationToken cancellationToken = default) =>
-        com.InvokeAsync(() =>
-        {
-            var wb = AcquireWorkbook(workbook);
-            List<ExcelWorksheet>? worksheets = null;
-            try
-            {
-                worksheets = GetWorksheets(wb, sheet);
-                var result = new List<FormulaCell>();
-                foreach (var ws in worksheets)
-                {
-                    var sheetName = ws.Name;
-                    var cells = ws.Cells;
-                    ExcelRange? formulas = null;
-                    try
-                    {
-                        try
-                        {
-                            formulas = cells.SpecialCells(ExcelInterop.XlCellType.xlCellTypeFormulas);
-                        }
-                        catch (COMException)
-                        {
-                            continue; // No formula cells on this sheet.
-                        }
-
-                        foreach (ExcelRange area in formulas.Areas)
-                        {
-                            try
-                            {
-                                foreach (ExcelRange cell in area)
-                                {
-                                    try
-                                    {
-                                        var formula = (string)cell.Formula2;
-                                        var value = ConvertScalar(cell.Value2);
-                                        string? spill = null;
-                                        if ((bool)cell.HasSpill)
-                                        {
-                                            var spillRange = cell.SpillingToRange;
-                                            try
-                                            {
-                                                spill = (string)spillRange.Address[false, false];
-                                            }
-                                            finally
-                                            {
-                                                ComRelease.Release(spillRange);
-                                            }
-                                        }
-
-                                        result.Add(new FormulaCell(sheetName, (string)cell.Address[false, false], formula, value, spill));
-                                    }
-                                    finally
-                                    {
-                                        ComRelease.Release(cell);
-                                    }
-                                }
-                            }
-                            finally
-                            {
-                                ComRelease.Release(area);
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        ComRelease.Release(formulas, cells);
-                    }
-                }
-
-                return result.ToArray();
-            }
-            finally
-            {
-                if (worksheets is not null)
-                {
-                    ComRelease.Release([.. worksheets]);
-                }
-
-                ComRelease.Release(wb);
-            }
-        }, cancellationToken);
+    public Task<ExcelPage<FormulaCell>> GetFormulasAsync(string workbook, string? sheet = null,
+        long startIndex = 0, int maxResults = 2000, CancellationToken cancellationToken = default) =>
+        ReadSpecialPage(workbook, sheet, startIndex, maxResults, false, ReadFormula, cancellationToken);
 
     public Task<DependencyTrace> TraceDependenciesAsync(string workbook, string sheet, string cell, bool allLevels = false, CancellationToken cancellationToken = default)
     {
@@ -291,84 +213,9 @@ public sealed partial class ExcelLiveService
         }, cancellationToken);
     }
 
-    public Task<CellError[]> FindErrorsAsync(string workbook, string? sheet = null, CancellationToken cancellationToken = default) =>
-        com.InvokeAsync(() =>
-        {
-            var wb = AcquireWorkbook(workbook);
-            List<ExcelWorksheet>? worksheets = null;
-            try
-            {
-                worksheets = GetWorksheets(wb, sheet);
-                var result = new List<CellError>();
-                foreach (var ws in worksheets)
-                {
-                    var sheetName = ws.Name;
-                    var cells = ws.Cells;
-                    try
-                    {
-                        foreach (var cellType in new[] { ExcelInterop.XlCellType.xlCellTypeFormulas, ExcelInterop.XlCellType.xlCellTypeConstants })
-                        {
-                            ExcelRange? errorCells = null;
-                            try
-                            {
-                                errorCells = cells.SpecialCells(cellType, ExcelInterop.XlSpecialCellsValue.xlErrors);
-                            }
-                            catch (COMException)
-                            {
-                                continue; // No error cells of this kind.
-                            }
-
-                            try
-                            {
-                                foreach (ExcelRange area in errorCells.Areas)
-                                {
-                                    try
-                                    {
-                                        foreach (ExcelRange cell in area)
-                                        {
-                                            try
-                                            {
-                                                // cell.Text is locale-dependent (e.g. '#ДЕЛ/0!'); map the error code instead.
-                                                var error = ConvertScalar(cell.Value2) as string ?? (string)cell.Text;
-                                                var formula = (bool)cell.HasFormula ? (string)cell.Formula2 : null;
-                                                result.Add(new CellError(sheetName, (string)cell.Address[false, false], error, formula));
-                                            }
-                                            finally
-                                            {
-                                                ComRelease.Release(cell);
-                                            }
-                                        }
-                                    }
-                                    finally
-                                    {
-                                        ComRelease.Release(area);
-                                    }
-                                }
-                            }
-                            finally
-                            {
-                                ComRelease.Release(errorCells);
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        ComRelease.Release(cells);
-                    }
-                }
-
-                return result.ToArray();
-            }
-            finally
-            {
-                if (worksheets is not null)
-                {
-                    ComRelease.Release([.. worksheets]);
-                }
-
-                ComRelease.Release(wb);
-            }
-        }, cancellationToken);
+    public Task<ExcelPage<CellError>> FindErrorsAsync(string workbook, string? sheet = null,
+        long startIndex = 0, int maxResults = 2000, CancellationToken cancellationToken = default) =>
+        ReadSpecialPage(workbook, sheet, startIndex, maxResults, true, ReadError, cancellationToken);
 
     public Task<string> FillRangeAsync(string workbook, string sheet, string source, string destination, CancellationToken cancellationToken = default)
     {
@@ -405,8 +252,13 @@ public sealed partial class ExcelLiveService
     {
         var target = CellRef.Parse(cell);
         var changing = CellRef.Parse(changingCell);
+        if (!double.IsFinite(targetValue))
+            throw OfficeMcpException.InvalidData("цель GoalSeek должна быть конечным числом");
         return com.InvokeAsync(() =>
         {
+            var app = apps.TryGetRunningApplication() ?? throw OfficeMcpException.ExcelNotRunning();
+            if (app.Calculation == ExcelInterop.XlCalculation.xlCalculationManual)
+                throw OfficeMcpException.InvalidData("для GoalSeek выполните excel_live_recalculate(mode=automatic)");
             var wb = AcquireWorkbook(workbook);
             ExcelWorksheet? ws = null;
             ExcelRange? targetRange = null;
@@ -421,18 +273,11 @@ public sealed partial class ExcelLiveService
                     throw OfficeMcpException.InvalidData($"ячейка {target.Address} не содержит формулу: GoalSeek подбирает вход для формулы");
                 }
 
-                bool success;
-                try
-                {
-                    success = targetRange.GoalSeek(targetValue, changingRange);
-                }
-                catch (COMException ex)
-                {
-                    throw OfficeMcpException.InvalidData($"GoalSeek не выполнен: {ex.Message}");
-                }
-
-                var value = success ? Convert.ToDouble(changingRange.Value2) : (double?)null;
-                return new GoalSeekResult(success, value);
+                var success = WithAlertsSuppressed(() => targetRange.GoalSeek(targetValue, changingRange));
+                if (!success) return new GoalSeekResult(false, null);
+                if (changingRange.Value2 is not double value || !double.IsFinite(value))
+                    throw OfficeMcpException.InvalidData("GoalSeek не вернул конечное число");
+                return new GoalSeekResult(true, value);
             }
             finally
             {
@@ -568,7 +413,7 @@ public sealed partial class ExcelLiveService
             try
             {
                 cell = ws.Range[current.Address];
-                if (isStart && precedents && (bool)cell.HasFormula && ((string)cell.Formula2).Contains('!'))
+                if (isStart && precedents && (bool)cell.HasFormula && FormulaText(cell).Contains('!'))
                 {
                     crossSheet = true;
                 }

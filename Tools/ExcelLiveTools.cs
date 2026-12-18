@@ -42,7 +42,9 @@ public sealed partial class ExcelLiveTools(ExcelLiveService live)
     [Description("Read live cell values and formulas from a workbook open in Excel. Values reflect the current " +
                  "recalculated state. formula is reported only for cells that really contain a formula; " +
                  "literal text starting with '=' is returned as a value with formula=null. " +
-                 "Range uses A1 notation ('A1', 'B2:D10'); omit to read the used range.")]
+                 "Range uses A1 notation ('A1', 'B2:D10'); omit to read the used range. " +
+                 "Up to 250000 cells as whole rows. Range is the page, requestedRange the input bounds. " +
+                 "If truncated, pass nextRange as range. No snapshot across calls.")]
     public Task<RangeData> ReadRange(
         [Description("Open workbook name (e.g. 'Book1.xlsx') or full path")] string workbook,
         [Description("Worksheet name")] string sheet,
@@ -122,13 +124,15 @@ public sealed partial class ExcelLiveTools(ExcelLiveService live)
         live.RecalculateAsync(workbook, sheet, range, fullRebuild, mode, cancellationToken);
 
     [McpServerTool(Name = "excel_live_get_formulas", ReadOnly = true, Idempotent = true)]
-    [Description("Get all formula cells of a sheet (or the whole workbook when sheet is omitted) in one call: " +
-                 "address, formula text (English names), current value and spill range for dynamic arrays.")]
-    public Task<FormulaCell[]> GetFormulas(
+    [Description("Page through formula cells with values and spill ranges in sheet, row, column order. " +
+                 "When truncated, pass nextIndex as startIndex. No snapshot across calls.")]
+    public Task<ExcelPage<FormulaCell>> GetFormulas(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Worksheet name; omit for all sheets")] string? sheet = null,
+        [Description("Zero-based match index")] long startIndex = 0,
+        [Description("Page size, 1 to 2000")] int maxResults = 2000,
         CancellationToken cancellationToken = default) =>
-        live.GetFormulasAsync(workbook, sheet, cancellationToken);
+        live.GetFormulasAsync(workbook, sheet, startIndex, maxResults, cancellationToken);
 
     [McpServerTool(Name = "excel_live_trace_dependencies", ReadOnly = true, Idempotent = true)]
     [Description("Trace formula dependencies of a cell: precedents (cells it reads) and dependents (cells that read it). " +
@@ -143,13 +147,15 @@ public sealed partial class ExcelLiveTools(ExcelLiveService live)
         live.TraceDependenciesAsync(workbook, sheet, cell, allLevels, cancellationToken);
 
     [McpServerTool(Name = "excel_live_find_errors", ReadOnly = true, Idempotent = true)]
-    [Description("Find all cells with error values (#REF!, #DIV/0!, #N/A, #NAME?, ...) in a sheet or the whole workbook: " +
-                 "address, error text and the formula (for formula cells).")]
-    public Task<CellError[]> FindErrors(
+    [Description("Page through Excel errors (formulas and constants) in sheet, row, column order. " +
+                 "When truncated, pass nextIndex as startIndex. No snapshot across calls.")]
+    public Task<ExcelPage<CellError>> FindErrors(
         [Description("Open workbook name or full path")] string workbook,
         [Description("Worksheet name; omit for all sheets")] string? sheet = null,
+        [Description("Zero-based match index")] long startIndex = 0,
+        [Description("Page size, 1 to 2000")] int maxResults = 2000,
         CancellationToken cancellationToken = default) =>
-        live.FindErrorsAsync(workbook, sheet, cancellationToken);
+        live.FindErrorsAsync(workbook, sheet, startIndex, maxResults, cancellationToken);
 
     [McpServerTool(Name = "excel_live_fill_range", Destructive = true, Idempotent = false)]
     [Description("AutoFill: extend formulas/values from a source range into a larger destination range that contains it " +

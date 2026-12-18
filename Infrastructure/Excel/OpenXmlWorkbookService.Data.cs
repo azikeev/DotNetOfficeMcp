@@ -31,7 +31,6 @@ public sealed partial class OpenXmlWorkbookService
         var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
 
         var matches = new List<FindMatch>();
-        var truncated = false;
         foreach (var (name, part) in EnumerateSheets(doc, sheet))
         {
             var sheetData = part.Worksheet!.GetFirstChild<SheetData>();
@@ -55,16 +54,12 @@ public sealed partial class OpenXmlWorkbookService
                     continue;
                 }
 
+                if (matches.Count == MaxFindResults) return new FindResult(matches.ToArray(), true);
                 matches.Add(new FindMatch(name, cell.CellReference.Value!, value, formula));
-                if (matches.Count >= MaxFindResults)
-                {
-                    truncated = true;
-                    return new FindResult(matches.ToArray(), true);
-                }
             }
         }
 
-        return new FindResult(matches.ToArray(), truncated);
+        return new FindResult(matches.ToArray(), false);
     }
 
     public ReplaceResult Replace(string path, string? sheet, string find, string replacement, string lookIn = "formulas", bool matchCase = false, bool matchEntireCell = false)
@@ -112,6 +107,7 @@ public sealed partial class OpenXmlWorkbookService
                         continue;
                     }
 
+                    EnsureSheetEditable(part);
                     var newText = matchEntireCell ? replacement : text.Replace(find, replacement, comparison);
                     object? content;
                     if (!matchEntireCell && cell.CellFormula is null && value is string)
@@ -184,6 +180,7 @@ public sealed partial class OpenXmlWorkbookService
         {
             using var doc = OpenWrite(tmp);
             var part = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
+            EnsureSheetEditable(part);
             var changes = new WorkbookChanges();
             if (clearMode != "formats")
             {
@@ -244,6 +241,7 @@ public sealed partial class OpenXmlWorkbookService
             var sharedStrings = doc.WorkbookPart!.SharedStringTablePart?.SharedStringTable;
             var sourcePart = GetWorksheetPart(doc, sheet, Path.GetFileName(full));
             var destPart = destSheet is null ? sourcePart : GetWorksheetPart(doc, destSheet, Path.GetFileName(full));
+            EnsureSheetEditable(destPart);
             if (pasteMode != "formats")
             {
                 EnsureArrayEditAllowed(destPart, destBounds);

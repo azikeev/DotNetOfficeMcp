@@ -46,7 +46,9 @@ public sealed partial class ExcelFileTools(OpenXmlWorkbookService workbooks)
     [McpServerTool(Name = "excel_file_read_range", ReadOnly = true, Idempotent = true)]
     [Description("Read cell values and formulas from an .xlsx file on disk (no Excel required). " +
                  "Returns rows of {value, formula}. Formula cells return the cached value (may be null " +
-                 "until the file is opened in Excel). Range uses A1 notation ('A1', 'B2:D10'); omit to read the used range.")]
+                 "until the file is opened in Excel). Range uses A1 notation ('A1', 'B2:D10'); omit to read the used range. " +
+                 "Up to 250000 cells as whole rows. Range is the page, requestedRange the input bounds. " +
+                 "If truncated, pass nextRange as range. No snapshot across calls.")]
     public RangeData ReadRange(
         [Description("Path of the .xlsx file")] string path,
         [Description("Worksheet name")] string sheet,
@@ -75,13 +77,14 @@ public sealed partial class ExcelFileTools(OpenXmlWorkbookService workbooks)
         new { path, sheet, usedRange = workbooks.GetUsedRange(path, sheet) };
 
     [McpServerTool(Name = "excel_file_get_formulas", ReadOnly = true, Idempotent = true)]
-    [Description("Get all formula cells of a sheet (or the whole workbook when sheet is omitted) from an .xlsx file " +
-                 "on disk: address, formula text and cached value (may be null until opened in Excel; no calculation " +
-                 "in file mode - use excel_live_get_formulas for current values).")]
-    public FormulaCell[] GetFormulas(
+    [Description("Page through formula cells with cached values (no calculation) in sheet, row, column order. " +
+                 "When truncated, pass nextIndex as startIndex. No snapshot across calls.")]
+    public ExcelPage<FormulaCell> GetFormulas(
         [Description("Path of the .xlsx file")] string path,
-        [Description("Worksheet name; omit for all sheets")] string? sheet = null) =>
-        workbooks.GetFormulas(path, sheet);
+        [Description("Worksheet name; omit for all sheets")] string? sheet = null,
+        [Description("Zero-based match index")] long startIndex = 0,
+        [Description("Page size, 1 to 2000")] int maxResults = 2000) =>
+        workbooks.GetFormulas(path, sheet, startIndex, maxResults);
 
     [McpServerTool(Name = "excel_file_list_names", ReadOnly = true, Idempotent = true)]
     [Description("List defined names of an .xlsx file on disk: name, reference ('=...') and scope (null = workbook, otherwise sheet name).")]

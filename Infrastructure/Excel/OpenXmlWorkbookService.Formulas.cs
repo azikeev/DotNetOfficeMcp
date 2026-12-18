@@ -12,8 +12,9 @@ namespace OfficeDotNetMCP.Infrastructure.Excel;
 /// </summary>
 public sealed partial class OpenXmlWorkbookService
 {
-    public FormulaCell[] GetFormulas(string path, string? sheet = null)
+    public ExcelPage<FormulaCell> GetFormulas(string path, string? sheet = null, long startIndex = 0, int maxResults = 2000)
     {
+        var result = new PageBuilder<FormulaCell>(startIndex, maxResults);
         var full = paths.ValidateExistingFile(path);
         using var doc = OpenRead(full);
         var workbookPart = doc.WorkbookPart!;
@@ -28,7 +29,6 @@ public sealed partial class OpenXmlWorkbookService
         }
 
         var selected = sheets.Select(s => s.Name!.Value!.ToUpperInvariant()).ToHashSet();
-        var result = new List<FormulaCell>();
         foreach (var (sheetElement, worksheetPart) in GridSheets(workbookPart))
         {
             if (!selected.Contains(sheetElement.Name!.Value!.ToUpperInvariant()))
@@ -49,15 +49,15 @@ public sealed partial class OpenXmlWorkbookService
                     continue;
                 }
 
-                result.Add(new FormulaCell(
+                if (!result.Add(() => new FormulaCell(
                     sheetElement.Name!.Value!,
                     cell.CellReference.Value!,
                     "=" + cell.CellFormula.Text,
-                    ReadValue(cell, sharedStrings)));
+                    ReadValue(cell, sharedStrings)))) return result.Finish(true);
             }
         }
 
-        return result.ToArray();
+        return result.Finish();
     }
 
     public NamedRange[] ListNames(string path)
