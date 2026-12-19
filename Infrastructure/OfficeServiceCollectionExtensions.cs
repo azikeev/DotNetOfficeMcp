@@ -30,13 +30,11 @@ public static class OfficeServiceCollectionExtensions
         if (apps.Contains("excel"))
         {
             services.AddSingleton<ExcelAppManager>();
-            services.AddSingleton<OpenXmlWorkbookService>();
             services.AddSingleton<ExcelLiveService>();
         }
         if (apps.Contains("word"))
         {
             services.AddSingleton<WordAppManager>();
-            services.AddSingleton<OpenXmlDocumentService>();
             services.AddSingleton<WordLiveService>();
         }
         return services;

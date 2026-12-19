@@ -10,7 +10,7 @@ using ExcelFormatConditions = Microsoft.Office.Interop.Excel.FormatConditions;
 using ExcelFormatCondition = Microsoft.Office.Interop.Excel.FormatCondition;
 using ExcelColorScale = Microsoft.Office.Interop.Excel.ColorScale;
 using ExcelDatabar = Microsoft.Office.Interop.Excel.Databar;
-using ExcelValidation = Microsoft.Office.Interop.Excel.Validation;
+using ExcelValidationRule = Microsoft.Office.Interop.Excel.Validation;
 
 namespace OfficeDotNetMCP.Infrastructure.Excel;
 
@@ -317,7 +317,7 @@ public sealed partial class ExcelLiveService
             var wb = AcquireWorkbook(workbook);
             ExcelWorksheet? ws = null;
             ExcelRange? rng = null;
-            ExcelValidation? validation = null;
+            ExcelValidationRule? validation = null;
             try
             {
                 ws = GetWorksheet(wb, sheet);

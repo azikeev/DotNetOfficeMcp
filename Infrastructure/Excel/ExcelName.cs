@@ -3,7 +3,7 @@ using OfficeDotNetMCP.Infrastructure.Office;
 
 namespace OfficeDotNetMCP.Infrastructure.Excel;
 
-/// <summary>Validation of defined (range) names shared by file and live modes.</summary>
+/// <summary>Validation of defined (range) names.</summary>
 public static partial class ExcelName
 {
     [GeneratedRegex(@"^[A-Za-z_\\][A-Za-z0-9_.\\]*$", RegexOptions.CultureInvariant)]

@@ -70,7 +70,7 @@ public sealed partial class ExcelLiveService
         finally { ComRelease.Release(columns, rows); }
     }
 
-    private static IEnumerable<CellRef> Positions(ExcelWorksheet sheet, bool errors)
+    private IEnumerable<CellRef> Positions(ExcelWorksheet sheet, bool errors)
     {
         var used = sheet.UsedRange;
         RangeRef bounds;
@@ -78,7 +78,7 @@ public sealed partial class ExcelLiveService
         finally { ComRelease.Release(used); }
 
         // Bound the area merge even when every other cell is a separate area.
-        var height = ExcelRangeLimits.MaxReadCells / bounds.ColumnCount;
+        var height = Math.Max(1, _maxReadCells / bounds.ColumnCount);
         for (int first = bounds.Start.Row; first <= bounds.End.Row; first += height)
         {
             var block = RangeRef.FromDimensions(new CellRef(first, bounds.Start.Column),
@@ -122,7 +122,7 @@ public sealed partial class ExcelLiveService
                 if (matches == null)
                     throw new COMException("Excel не подтвердил отсутствие совпадений SpecialCells.");
             }
-            catch (COMException ex) when (NoMatchingCells(ex)) { }
+            catch (COMException ex) when (NoMatchingCells(ex, errors, () => source.HasFormula)) { }
             if (matches == null) yield break;
             areas = matches.Areas;
             int count = areas.Count;
@@ -136,11 +136,22 @@ public sealed partial class ExcelLiveService
         finally { ComRelease.Release(areas, matches); }
     }
 
-    // Excel uses 0x800A03EC for many unrelated errors. Unknown translations fail closed.
-    internal static bool NoMatchingCells(COMException ex) =>
-        ex.HResult == unchecked((int)0x800A03EC) &&
-        ex.Message.Trim().TrimEnd('.') is "No cells were found" or "Ячейки не найдены" or
-            "Не найдено ни одной ячейки" or "Не найдено ни одной ячейки, удовлетворяющей указанным условиям";
+    // Excel also reports unrelated failures as 1004. HasFormula can confirm the
+    // absence of formulas, but cannot rule out errors in constant cells.
+    internal static bool NoMatchingCells(COMException ex, bool errors = true, Func<object?>? hasFormula = null)
+    {
+        if (ex.HResult != unchecked((int)0x800A03EC)) return false;
+        if (ex.Message.Trim().TrimEnd('.') is "No cells were found" or "Ячейки не найдены" or
+            "Не найдено ни одной ячейки" or "Не найдено ни одной ячейки, удовлетворяющей указанным условиям")
+            return true;
+        if (errors || hasFormula is null) return false;
+        try { return hasFormula() is false; }
+        catch (Exception probe) when (probe is COMException or InvalidComObjectException)
+        {
+            // Preserve the original sheet and HRESULT in AppendSheet.
+            return false;
+        }
+    }
 
     private static bool MemberMissing(COMException ex) =>
         ex.HResult is unchecked((int)0x80020003) or unchecked((int)0x80020006);

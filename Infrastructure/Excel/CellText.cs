@@ -3,7 +3,7 @@ using OfficeDotNetMCP.Infrastructure.Office;
 
 namespace OfficeDotNetMCP.Infrastructure.Excel;
 
-/// <summary>Shared text helpers for find/replace across file and live modes.</summary>
+/// <summary>Text conversion for Excel search and replacement.</summary>
 internal static class CellText
 {
     public static bool ParseLookIn(string lookIn) => lookIn?.ToLowerInvariant() switch

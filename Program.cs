@@ -32,7 +32,7 @@ if (apps.Length == 0 || unknownApps.Length > 0)
 }
 
 // Tool-level configuration: 'tools' (allow) and 'exclude-tools' (deny) accept
-// comma-separated case-insensitive patterns with '*' wildcards, e.g. "excel_file_*,ping".
+// comma-separated case-insensitive patterns with '*' wildcards, e.g. "excel_live_*,ping".
 // Sources: --tools/--exclude-tools args, DOTNET_ env vars, appsettings.json next to the exe.
 var toolFilter = new McpToolFilter(
     builder.Configuration["tools"],
@@ -51,11 +51,9 @@ foreach (var app in apps)
     switch (app)
     {
         case "excel":
-            toolCount += mcp.WithFilteredTools(typeof(ExcelFileTools), toolFilter);
             toolCount += mcp.WithFilteredTools(typeof(ExcelLiveTools), toolFilter);
             break;
         case "word":
-            toolCount += mcp.WithFilteredTools(typeof(WordFileTools), toolFilter);
             toolCount += mcp.WithFilteredTools(typeof(WordLiveTools), toolFilter);
             break;
     }

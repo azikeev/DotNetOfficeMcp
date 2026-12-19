@@ -16,7 +16,7 @@ public sealed partial class ExcelLiveService
     public Task<string[]> AddSheetAsync(string workbook, string name, int? position = null, CancellationToken cancellationToken = default) =>
         com.InvokeAsync(() =>
         {
-            OpenXmlWorkbookService.ValidateSheetName(name);
+            ExcelValidation.ValidateSheetName(name);
             var wb = AcquireWorkbook(workbook);
             Microsoft.Office.Interop.Excel.Sheets? worksheets = null;
             ExcelWorksheet? last = null;
@@ -83,7 +83,7 @@ public sealed partial class ExcelLiveService
             ExcelWorksheet? ws = null;
             try
             {
-                OpenXmlWorkbookService.ValidateSheetName(newName);
+                ExcelValidation.ValidateSheetName(newName);
                 ws = GetWorksheet(wb, sheet);
                 EnsureNameFree(wb, newName, sheet);
                 ws.Name = newName;
@@ -123,7 +123,7 @@ public sealed partial class ExcelLiveService
             var mutated = false;
             try
             {
-                OpenXmlWorkbookService.ValidateSheetName(newName);
+                ExcelValidation.ValidateSheetName(newName);
                 ws = GetWorksheet(wb, sheet);
                 CheckStructureEditable(wb);
                 EnsureNameFree(wb, newName, exclude: null);
@@ -311,7 +311,7 @@ public sealed partial class ExcelLiveService
     public Task<string> SetRowsAsync(string workbook, string sheet, int startRow, int count = 1, double? height = null, bool? hidden = null, CancellationToken cancellationToken = default)
     {
         var (start, end) = ValidateBand(startRow, count, CellRef.MaxRow);
-        OpenXmlWorkbookService.ValidateRowSettings(height, hidden);
+        ExcelValidation.ValidateRowSettings(height, hidden);
         return com.InvokeAsync(() =>
         {
             var wb = AcquireWorkbook(workbook);

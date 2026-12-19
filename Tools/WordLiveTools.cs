@@ -61,9 +61,9 @@ public sealed class WordLiveTools(WordLiveService documents)
                  "replacement count and positions (paragraph index + character offset in the original paragraph " +
                  "text, before any replacements). matchCase/wholeWord optional; maxReplacements caps the total. " +
                  "Replacement preserves character formatting. " +
-                 "find is matched literally like word_file_replace_text: Word '^' codes (^t, ^p) are not " +
+                 "find is matched literally: Word '^' codes (^t, ^p) are not " +
                  "interpreted; use a real tab character to find tabs. find/replace must not contain line breaks; " +
-                 "find is limited to 255 characters after escaping '^' (use word_file_replace_text for longer).")]
+                 "find is limited to 255 characters after escaping '^'.")]
     public Task<ReplaceResult> ReplaceText(
         [Description("Open document name or full path")] string document,
         [Description("Text to find (non-empty, no line breaks)")] string find,

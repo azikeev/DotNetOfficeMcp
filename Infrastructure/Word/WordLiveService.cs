@@ -19,7 +19,7 @@ namespace OfficeDotNetMCP.Infrastructure.Word;
 /// Live-mode Word operations via COM Interop on open documents: changes are shown to the
 /// user immediately. Every COM call runs on the STA dispatcher and every acquired RCW is
 /// released before returning. Paragraph indices count top-level main-story paragraphs only
-/// (table cell paragraphs are skipped, matching word_file_*).
+/// (table cell paragraphs are skipped).
 /// </summary>
 public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, PathGuard paths)
 {
@@ -257,7 +257,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
             // Word Find rejects longer strings with a COMException mid-edit; fail clearly
             // before any change (escaping can grow the string beyond the limit).
             throw OfficeMcpException.InvalidData(
-                $"строка поиска слишком длинная для Word Find: {findText.Length} символов после экранирования (максимум 255); используйте word_file_replace_text");
+                $"строка поиска слишком длинная для Word Find: {findText.Length} символов после экранирования (максимум 255)");
         }
         return com.InvokeAsync(() =>
         {
@@ -1656,7 +1656,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                     ComRelease.Release(prng);
                 }
 
-                return new FormatResult(paragraphIndex, start, end, OpenXmlDocumentService.AppliedNames(spec));
+                return new FormatResult(paragraphIndex, start, end, WordFormatting.AppliedNames(spec));
             }
             finally
             {

@@ -149,7 +149,7 @@ public sealed partial class ExcelLiveService(ComDispatcher dispatcher, ExcelAppM
         var seeds = sheets is null or { Count: 0 } ? [new SheetSeed("Sheet1")] : sheets;
         foreach (var seed in seeds)
         {
-            OpenXmlWorkbookService.ValidateSheetName(seed.Name);
+            ExcelValidation.ValidateSheetName(seed.Name);
         }
 
         if (seeds.Select(s => s.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != seeds.Count)

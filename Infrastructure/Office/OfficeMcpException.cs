@@ -29,7 +29,6 @@ public enum OfficeErrorCode
     DocumentNeverSaved,
     FileAccessDenied,
     FileIoError,
-    FileConflict,
     Busy,
 }
 
@@ -57,28 +56,28 @@ public sealed class OfficeMcpException : McpException
     public static OfficeMcpException Busy(string application) => new(
         OfficeErrorCode.Busy,
         $"{application} не отвечает на запросы: приложение занято (вероятно, открыт модальный диалог).",
-        "Закройте диалог в окне приложения и повторите вызов; для работы с файлом на диске используйте файловые инструменты.");
+        "Закройте диалог в окне приложения и повторите вызов.");
 
     public static OfficeMcpException ExcelNotInstalled() => new(
         OfficeErrorCode.ExcelNotInstalled,
         "Excel не установлен на этом компьютере: живые операции (excel_live_*) недоступны.",
-        "Используйте файловые инструменты excel_file_* — они работают без установленного Office.");
+        "Установите настольное приложение Excel.");
 
     public static OfficeMcpException ExcelLaunchFailed(Exception inner) => new(
         OfficeErrorCode.ExcelLaunchFailed,
         "Не удалось запустить Excel через COM.",
-        "Проверьте установку Office; для работы без Excel используйте excel_file_*.",
+        "Проверьте установку Office.",
         inner);
 
     public static OfficeMcpException ExcelNotRunning() => new(
         OfficeErrorCode.ExcelNotRunning,
         "Excel не запущен: нет открытых книг.",
-        "Откройте книгу через excel_live_open_workbook, создайте новую через excel_live_create_workbook или используйте excel_file_*.");
+        "Откройте книгу через excel_live_open_workbook, создайте новую через excel_live_create_workbook.");
 
     public static OfficeMcpException WorkbookNotOpen(string workbook) => new(
         OfficeErrorCode.WorkbookNotOpen,
         $"Книга '{workbook}' не открыта в Excel.",
-        "Откройте её через excel_live_open_workbook, создайте новую через excel_live_create_workbook или используйте excel_file_* для файла на диске.");
+        "Откройте её через excel_live_open_workbook, создайте новую через excel_live_create_workbook.");
 
     public static OfficeMcpException FileLockedByExcel(string path) => new(
         OfficeErrorCode.FileLockedByExcel,
@@ -88,7 +87,7 @@ public sealed class OfficeMcpException : McpException
     public static OfficeMcpException FileNotFound(string path) => new(
         OfficeErrorCode.FileNotFound,
         $"Файл '{path}' не найден.",
-        "Проверьте путь или создайте книгу через excel_file_create_workbook / excel_live_create_workbook.");
+        "Проверьте путь или создайте книгу через excel_live_create_workbook.");
 
     public static OfficeMcpException InvalidPath(string path, string reason) => new(
         OfficeErrorCode.InvalidPath,
@@ -116,12 +115,12 @@ public sealed class OfficeMcpException : McpException
     public static OfficeMcpException SheetNotFound(string sheet, string workbook) => new(
         OfficeErrorCode.SheetNotFound,
         $"Лист '{sheet}' не найден в '{workbook}'.",
-        "Получите список листов через excel_file_list_sheets или excel_live_list_workbooks.");
+        "Получите список листов через excel_live_list_workbooks.");
 
     public static OfficeMcpException FileAlreadyExists(string path) => new(
         OfficeErrorCode.FileAlreadyExists,
         $"Файл '{path}' уже существует.",
-        "Выберите другой путь или работайте с существующим файлом через excel_file_read_range / excel_live_open_workbook.");
+        "Выберите другой путь или работайте с существующим файлом через excel_live_open_workbook.");
 
     public static OfficeMcpException WorkbookNeverSaved(string workbook) => new(
         OfficeErrorCode.WorkbookNeverSaved,
@@ -136,28 +135,28 @@ public sealed class OfficeMcpException : McpException
     public static OfficeMcpException NameNotFound(string name) => new(
         OfficeErrorCode.NameNotFound,
         $"Имя '{name}' не найдено среди именованных диапазонов книги.",
-        "Получите список имён через excel_file_list_names или excel_live_list_names.");
+        "Получите список имён через excel_live_list_names.");
 
     public static OfficeMcpException WordNotInstalled() => new(
         OfficeErrorCode.WordNotInstalled,
         "Word не установлен на этом компьютере: живые операции (word_live_*) недоступны.",
-        "Используйте файловые инструменты word_file_* — они работают без установленного Office.");
+        "Установите настольное приложение Word.");
 
     public static OfficeMcpException WordLaunchFailed(Exception inner) => new(
         OfficeErrorCode.WordLaunchFailed,
         "Не удалось запустить Word через COM.",
-        "Проверьте установку Office; для работы без Word используйте word_file_*.",
+        "Проверьте установку Office.",
         inner);
 
     public static OfficeMcpException WordNotRunning() => new(
         OfficeErrorCode.WordNotRunning,
         "Word не запущен: нет открытых документов.",
-        "Откройте документ через word_live_open_document, создайте новый через word_live_create_document или используйте word_file_*.");
+        "Откройте документ через word_live_open_document, создайте новый через word_live_create_document.");
 
     public static OfficeMcpException DocumentNotOpen(string document) => new(
         OfficeErrorCode.DocumentNotOpen,
         $"Документ '{document}' не открыт в Word.",
-        "Откройте его через word_live_open_document, создайте новый через word_live_create_document или используйте word_file_* для файла на диске.");
+        "Откройте его через word_live_open_document, создайте новый через word_live_create_document.");
 
     public static OfficeMcpException FileLockedByWord(string path) => new(
         OfficeErrorCode.FileLockedByWord,
@@ -172,12 +171,12 @@ public sealed class OfficeMcpException : McpException
     public static OfficeMcpException WordFileNotFound(string path) => new(
         OfficeErrorCode.FileNotFound,
         $"Файл '{path}' не найден.",
-        "Проверьте путь или создайте документ через word_file_create_document / word_live_create_document.");
+        "Проверьте путь или создайте документ через word_live_create_document.");
 
     public static OfficeMcpException WordFileAlreadyExists(string path) => new(
         OfficeErrorCode.FileAlreadyExists,
         $"Файл '{path}' уже существует.",
-        "Выберите другой путь или работайте с существующим файлом через word_file_read_text / word_live_open_document.");
+        "Выберите другой путь или работайте с существующим файлом через word_live_open_document.");
 
     public static OfficeMcpException FileAccessDenied(string path) => new(
         OfficeErrorCode.FileAccessDenied,
@@ -190,8 +189,4 @@ public sealed class OfficeMcpException : McpException
         "Проверьте свободное место на диске и доступность каталога.",
         inner);
 
-    public static OfficeMcpException FileConflict(string path) => new(
-        OfficeErrorCode.FileConflict,
-        $"Файл '{path}' был изменён во время редактирования: запись отклонена, чтобы не потерять подтверждённые правки.",
-        "Повторите операцию, чтобы работать с актуальным содержимым файла.");
 }
