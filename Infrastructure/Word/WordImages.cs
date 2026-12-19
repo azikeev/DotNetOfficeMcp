@@ -5,7 +5,7 @@ namespace OfficeDotNetMCP.Infrastructure.Word;
 internal sealed record WordImageInfo(string Format, int PixelWidth, int PixelHeight);
 
 /// <summary>
-/// Image format detection and size math shared by both modes. Supported formats: PNG, JPEG,
+/// Image format detection and size math. Supported formats: PNG, JPEG,
 /// GIF, BMP (headers parsed directly - no imaging dependency). Natural size assumes 96 DPI;
 /// when only one dimension is given the other preserves the aspect ratio.
 /// </summary>

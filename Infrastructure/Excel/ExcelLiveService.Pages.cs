@@ -70,6 +70,8 @@ public sealed partial class ExcelLiveService
         finally { ComRelease.Release(columns, rows); }
     }
 
+    internal int RowsPerBlock(int columns) => Math.Max(1, _maxReadCells / columns);
+
     private IEnumerable<CellRef> Positions(ExcelWorksheet sheet, bool errors)
     {
         var used = sheet.UsedRange;
@@ -78,7 +80,7 @@ public sealed partial class ExcelLiveService
         finally { ComRelease.Release(used); }
 
         // Bound the area merge even when every other cell is a separate area.
-        var height = Math.Max(1, _maxReadCells / bounds.ColumnCount);
+        var height = RowsPerBlock(bounds.ColumnCount);
         for (int first = bounds.Start.Row; first <= bounds.End.Row; first += height)
         {
             var block = RangeRef.FromDimensions(new CellRef(first, bounds.Start.Column),

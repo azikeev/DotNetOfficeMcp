@@ -339,7 +339,7 @@ public sealed partial class ExcelLiveService
 
                 var fullName = sheet is null ? name : $"{sheet}!{name}";
                 names = wb.Names;
-                names.Add(Name: fullName, RefersTo: reference);
+                ComRelease.Release(names.Add(Name: fullName, RefersTo: reference));
                 return new NamedRange(name, reference, sheet);
             }
             finally

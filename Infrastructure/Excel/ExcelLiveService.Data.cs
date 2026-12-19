@@ -70,6 +70,11 @@ public sealed partial class ExcelLiveService
         try
         {
             spill = cell.HasSpill is true;
+            // A one-cell dynamic formula (e.g. SEQUENCE(1)) need not be spilling
+            // yet. Writing it via Formula would prevent a replacement from spilling.
+            // Legacy CSE arrays also have SavedAsArray, but report HasArray.
+            if (!spill && !hasArray && inFormulas && cell.HasFormula is true && cell.SavedAsArray is true)
+                return FormulaMode.Dynamic;
         }
         catch (System.Runtime.InteropServices.COMException ex) when
             (ex.HResult is unchecked((int)0x80020003) or unchecked((int)0x80020006))
@@ -500,7 +505,7 @@ public sealed partial class ExcelLiveService
     /// <summary>Collects matching cell addresses via Find/FindNext, stopping when the search wraps around.</summary>
     private static IEnumerable<string> FindAddresses(ExcelWorksheet ws, string query, bool inFormulas, bool matchCase, bool whole, int? limit = null)
     {
-        // Literal search like File mode: Excel Find treats * and ? as wildcards and ~ as
+        // Literal search: Excel Find treats * and ? as wildcards and ~ as
         // the escape character, so escape all three (tilde first).
         var literalQuery = query.Replace("~", "~~").Replace("*", "~*").Replace("?", "~?");
         ExcelRange? used = null;
@@ -510,7 +515,7 @@ public sealed partial class ExcelLiveService
         {
             used = ws.UsedRange;
             // Find starts AFTER the After cell: anchoring it to the last cell makes the
-            // search begin at the top-left, so addresses come in File-mode row order.
+            // search begin at the top-left, so addresses come in row-major order.
             last = ws.Range[RangeBounds(used).End.Address];
             ExcelRange? FindFrom(object after) => used.Find(literalQuery,
                 After: after,

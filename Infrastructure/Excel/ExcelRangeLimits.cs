@@ -6,25 +6,22 @@ namespace OfficeDotNetMCP.Infrastructure.Excel;
 /// so an enormous request fails fast instead of overflowing int arithmetic or allocating gigabytes.</summary>
 internal static class ExcelRangeLimits
 {
-    /// <summary>One full column (1 048 576 cells) is the largest rectangle a dense file/live
+    /// <summary>One full column (1 048 576 cells) is the largest rectangle a dense
     /// operation may materialize; two columns are rejected with a hint to split the request.</summary>
     public const int MaxDenseCells = 1_048_576;
     public const int MaxReadCells = 250_000;
 
-    internal static void CheckReadable(int rows, int columns, bool live) =>
-        CheckReadable(rows, columns, live, MaxReadCells);
-
-    internal static void CheckReadable(int rows, int columns, bool live, int maxCells)
+    internal static void CheckReadable(int rows, int columns, int maxCells = MaxReadCells)
     {
         if (rows < 1 || columns < 1 || (long)rows * columns > maxCells)
             throw OfficeMcpException.InvalidData(
-                $"для чтения {(live ? "Live" : "File")} требуется от 1 до {maxCells} ячеек на странице. Уменьшите диапазон.");
+                $"для чтения Live требуется от 1 до {maxCells} ячеек на странице. Уменьшите диапазон.");
     }
 
-    internal static (RangeRef Page, string? Next) ReadPage(RangeRef request, int limit, bool live)
+    internal static (RangeRef Page, string? Next) ReadPage(RangeRef request, int limit)
     {
         var count = Math.Min(request.RowCount, limit / request.ColumnCount);
-        CheckReadable(count, request.ColumnCount, live, limit);
+        CheckReadable(count, request.ColumnCount, limit);
         if (count == request.RowCount)
             return (request, null);
 

@@ -10,8 +10,7 @@ using ExcelWorksheet = Microsoft.Office.Interop.Excel.Worksheet;
 namespace OfficeDotNetMCP.Infrastructure.Excel;
 
 /// <summary>
-/// Stage 3.5: charts, images and pivot tables - live mode only. File mode does not produce
-/// the binary chart/image/pivot parts; use these tools on a workbook open in Excel.
+/// Create charts, insert pictures and build pivot tables using Excel.
 /// </summary>
 public sealed partial class ExcelLiveService
 {

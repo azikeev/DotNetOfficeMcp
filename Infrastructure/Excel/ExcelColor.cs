@@ -3,8 +3,7 @@ using OfficeDotNetMCP.Infrastructure.Office;
 namespace OfficeDotNetMCP.Infrastructure.Excel;
 
 /// <summary>
-/// Shared '#RRGGBB' color parsing for formatting tools. Produces the ARGB hex used by Open XML
-/// and the OLE color (r + g&lt;&lt;8 + b&lt;&lt;16) used by COM Font.Color/Interior.Color.
+/// Convert '#RRGGBB' to the OLE color used by COM Font.Color and Interior.Color.
 /// </summary>
 internal static class ExcelColor
 {
@@ -26,13 +25,6 @@ internal static class ExcelColor
             Convert.ToByte(text[0..2], 16),
             Convert.ToByte(text[2..4], 16),
             Convert.ToByte(text[4..6], 16));
-    }
-
-    /// <summary>Open XML ARGB hex (alpha FF), e.g. '#FF8000' -> 'FFFF8000'.</summary>
-    public static string ToArgb(string hex)
-    {
-        var (r, g, b) = ParseRgb(hex);
-        return $"FF{r:X2}{g:X2}{b:X2}";
     }
 
     /// <summary>OLE automation color for COM (red low byte, blue high byte).</summary>

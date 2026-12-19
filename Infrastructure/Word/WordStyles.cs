@@ -3,33 +3,31 @@ using WordBuiltinStyle = Microsoft.Office.Interop.Word.WdBuiltinStyle;
 
 namespace OfficeDotNetMCP.Infrastructure.Word;
 
-internal sealed record WordStyleEntry(string Canonical, string XmlName, WordBuiltinStyle Builtin, int HeadingLevel = 0);
+internal sealed record WordStyleEntry(string Canonical, WordBuiltinStyle Builtin);
 
 /// <summary>
-/// Locale-independent style catalog: canonical names exposed to the agent map to Open XML
-/// style names (w:name) in file mode and to WdBuiltinStyle ids in live mode. Localized style
-/// names ("Заголовок 1") never appear in the API.
+/// Map canonical names to built-in styles without depending on the Word UI language.
 /// </summary>
 internal static class WordStyles
 {
     public static readonly WordStyleEntry[] Catalog =
     [
-        new("Normal", "normal", WordBuiltinStyle.wdStyleNormal),
-        new("Heading1", "heading 1", WordBuiltinStyle.wdStyleHeading1, 1),
-        new("Heading2", "heading 2", WordBuiltinStyle.wdStyleHeading2, 2),
-        new("Heading3", "heading 3", WordBuiltinStyle.wdStyleHeading3, 3),
-        new("Heading4", "heading 4", WordBuiltinStyle.wdStyleHeading4, 4),
-        new("Heading5", "heading 5", WordBuiltinStyle.wdStyleHeading5, 5),
-        new("Heading6", "heading 6", WordBuiltinStyle.wdStyleHeading6, 6),
-        new("Heading7", "heading 7", WordBuiltinStyle.wdStyleHeading7, 7),
-        new("Heading8", "heading 8", WordBuiltinStyle.wdStyleHeading8, 8),
-        new("Heading9", "heading 9", WordBuiltinStyle.wdStyleHeading9, 9),
-        new("Title", "title", WordBuiltinStyle.wdStyleTitle),
-        new("Subtitle", "subtitle", WordBuiltinStyle.wdStyleSubtitle),
-        new("Quote", "quote", WordBuiltinStyle.wdStyleQuote),
-        new("IntenseQuote", "intense quote", WordBuiltinStyle.wdStyleIntenseQuote),
-        new("ListParagraph", "list paragraph", WordBuiltinStyle.wdStyleListParagraph),
-        new("Caption", "caption", WordBuiltinStyle.wdStyleCaption),
+        new("Normal", WordBuiltinStyle.wdStyleNormal),
+        new("Heading1", WordBuiltinStyle.wdStyleHeading1),
+        new("Heading2", WordBuiltinStyle.wdStyleHeading2),
+        new("Heading3", WordBuiltinStyle.wdStyleHeading3),
+        new("Heading4", WordBuiltinStyle.wdStyleHeading4),
+        new("Heading5", WordBuiltinStyle.wdStyleHeading5),
+        new("Heading6", WordBuiltinStyle.wdStyleHeading6),
+        new("Heading7", WordBuiltinStyle.wdStyleHeading7),
+        new("Heading8", WordBuiltinStyle.wdStyleHeading8),
+        new("Heading9", WordBuiltinStyle.wdStyleHeading9),
+        new("Title", WordBuiltinStyle.wdStyleTitle),
+        new("Subtitle", WordBuiltinStyle.wdStyleSubtitle),
+        new("Quote", WordBuiltinStyle.wdStyleQuote),
+        new("IntenseQuote", WordBuiltinStyle.wdStyleIntenseQuote),
+        new("ListParagraph", WordBuiltinStyle.wdStyleListParagraph),
+        new("Caption", WordBuiltinStyle.wdStyleCaption),
     ];
 
     public static WordStyleEntry Resolve(string? style)
@@ -39,9 +37,6 @@ internal static class WordStyles
             ?? throw OfficeMcpException.InvalidData(
                 $"неизвестный стиль '{style}'. Поддерживаются: {string.Join(", ", Catalog.Select(s => s.Canonical))}.");
     }
-
-    public static string? CanonicalFromXmlName(string xmlName) =>
-        Catalog.FirstOrDefault(s => string.Equals(s.XmlName, xmlName, StringComparison.OrdinalIgnoreCase))?.Canonical;
 
     public static int HeadingLevel(string canonical) =>
         canonical.StartsWith("Heading", StringComparison.OrdinalIgnoreCase) &&
@@ -233,7 +228,7 @@ internal static class WordValidation
         }
         if (spec.PaperSize is not null && WordPageSizes.Resolve(spec.PaperSize) is null)
         {
-            throw OfficeMcpException.InvalidData($"paperSize должен быть: {string.Join(", ", WordPageSizes.Catalog.Select(p => p.Name))}.");
+            throw OfficeMcpException.InvalidData($"paperSize должен быть: {string.Join(", ", WordPageSizes.Catalog)}.");
         }
         foreach (var margin in new[] { spec.MarginTop, spec.MarginBottom, spec.MarginLeft, spec.MarginRight })
         {
@@ -377,32 +372,16 @@ internal static class WordValidation
     }
 }
 
-internal sealed record WordPaperSize(string Name, uint WidthTwips, uint HeightTwips);
-
-/// <summary>Paper catalog in portrait orientation; sizes in twips (1 pt = 20 twips).</summary>
 internal static class WordPageSizes
 {
-    public static readonly WordPaperSize[] Catalog =
-    [
-        new("a4", 11906, 16838),
-        new("a3", 16838, 23811),
-        new("a5", 8391, 11906),
-        new("letter", 12240, 15840),
-        new("legal", 12240, 20160),
-    ];
+    internal static readonly string[] Catalog = ["a4", "a3", "a5", "letter", "legal"];
 
-    public static WordPaperSize? Resolve(string? name) =>
-        Catalog.FirstOrDefault(p => string.Equals(p.Name, name?.Trim(), StringComparison.OrdinalIgnoreCase));
+    public static string? Resolve(string? name) =>
+        Catalog.FirstOrDefault(p => string.Equals(p, name?.Trim(), StringComparison.OrdinalIgnoreCase));
 
     public static string? NormalizeOrientation(string? orientation)
     {
         var value = orientation?.Trim().ToLowerInvariant();
         return value is "portrait" or "landscape" ? value : null;
-    }
-
-    public static string NameFromDimensions(uint width, uint height)
-    {
-        var (w, h) = width <= height ? (width, height) : (height, width);
-        return Catalog.FirstOrDefault(p => p.WidthTwips == w && p.HeightTwips == h)?.Name ?? "custom";
     }
 }

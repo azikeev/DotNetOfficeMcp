@@ -277,7 +277,7 @@ public sealed partial class ExcelLiveService(ComDispatcher dispatcher, ExcelAppM
                     finally { ComRelease.Release(used); }
                 }
 
-                var (page, next) = ExcelRangeLimits.ReadPage(requested.Value, _maxReadCells, live: true);
+                var (page, next) = ExcelRangeLimits.ReadPage(requested.Value, _maxReadCells);
                 rng = ws.Range[page.Address];
                 var rows = page.RowCount;
                 var columns = page.ColumnCount;

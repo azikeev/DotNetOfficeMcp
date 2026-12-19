@@ -249,7 +249,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         CancellationToken cancellationToken = default)
     {
         WordValidation.ValidateReplace(find, replace, maxReplacements);
-        // Literal search like File mode: Word Find interprets '^' codes (^t tab, ^p
+        // Literal search: Word Find interprets '^' codes (^t tab, ^p
         // paragraph mark), so escape the caret and encode a real tab explicitly.
         var findText = find.Replace("^", "^^").Replace("\t", "^t");
         if (findText.Length > 255)
@@ -1370,7 +1370,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
         return positions;
     }
 
-    /// <summary>R19-03: text as file mode sees it — the characters Word reports for shapes are dropped
+    /// <summary>R19-03: visible text — the characters Word reports for shapes are dropped
     /// by position. Reference marks need no handling here: Word already omits them from Range.Text.</summary>
     private static string VisibleText(WordDocument doc, WordRange rng)
     {
@@ -1760,7 +1760,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                 {
                     if (spec.PaperSize is not null)
                     {
-                        setup.PaperSize = MapPaperSize(WordPageSizes.Resolve(spec.PaperSize)!.Name);
+                        setup.PaperSize = MapPaperSize(WordPageSizes.Resolve(spec.PaperSize)!);
                     }
                     if (WordPageSizes.NormalizeOrientation(spec.Orientation) is { } orient)
                     {
@@ -1812,7 +1812,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                     try
                     {
                         FillTable(table, data);
-                        ApplyTableBorders(table, tableStyle == "grid");
+                        ApplyTableBorders(table, tableStyle == "grid", data.Length > 1 || data[0].Length > 1);
                         if (hasHeader)
                         {
                             var firstRow = table.Rows[1];
@@ -2084,7 +2084,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
                     var shape = doc.InlineShapes.AddPicture(imageFull, LinkToFile: false, SaveWithDocument: true, Range: shapeRange);
                     try
                     {
-                        // Both modes set explicit dimensions so sizes match regardless of image DPI.
+                        // Set explicit dimensions so sizes match regardless of image DPI.
                         shape.LockAspectRatio = Microsoft.Office.Core.MsoTriState.msoFalse;
                         shape.Width = (float)w;
                         shape.Height = (float)h;
@@ -2210,18 +2210,19 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
     private static string CellText(string raw) =>
         raw.TrimEnd('\r', '\a').Replace('\r', '\n').Replace('\v', '\n');
 
-    private static void ApplyTableBorders(Table table, bool grid)
+    private static void ApplyTableBorders(Table table, bool grid, bool hasInterior)
     {
         var borders = table.Borders;
         try
         {
             var line = grid ? WdLineStyle.wdLineStyleSingle : WdLineStyle.wdLineStyleNone;
             borders.OutsideLineStyle = line;
-            borders.InsideLineStyle = line;
+            // Word rejects inside-border operations for a single-cell table.
+            if (hasInterior) borders.InsideLineStyle = line;
             if (grid)
             {
                 borders.OutsideLineWidth = WdLineWidth.wdLineWidth050pt;
-                borders.InsideLineWidth = WdLineWidth.wdLineWidth050pt;
+                if (hasInterior) borders.InsideLineWidth = WdLineWidth.wdLineWidth050pt;
             }
         }
         finally
@@ -2291,7 +2292,7 @@ public sealed class WordLiveService(ComDispatcher com, WordAppManager apps, Path
 
     /// <summary>
     /// Reads direct (non-style) formatting of a paragraph from its Flat OPC XML. Runs inside
-    /// hyperlinks/fields count toward offsets but are not captured (same limitation as file mode).
+    /// hyperlinks/fields count toward offsets but are not captured.
     /// </summary>
     private static DirectFormatting ReadDirectFormatting(WordRange prng)
     {

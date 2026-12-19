@@ -246,36 +246,21 @@ public sealed class WordAppManager(ComDispatcher com, ILogger<WordAppManager> lo
         {
             com.Invoke(() =>
             {
-                var app = _app!;
-                _app = null;
                 try
                 {
-                    if (_launchedByUs)
-                    {
-                        var documents = app.Documents;
-                        try
-                        {
-                            if (documents.Count == 0)
-                            {
-                                app.Quit();
-                            }
-                            else
-                            {
-                                logger.LogWarning(
-                                    "Leaving the launched Word running: {Count} document(s) still open.",
-                                    documents.Count);
-                            }
-                        }
-                        finally
-                        {
-                            ComRelease.Release(documents);
-                        }
-                    }
+                    QuitIfIdle();
                 }
                 finally
                 {
-                    // One decrement per acquisition: the RCW is shared per COM identity.
-                    Marshal.ReleaseComObject(app);
+                    // QuitIfIdle releases and waits for our empty instance.
+                    // Otherwise leave all documents open and release only our reference.
+                    if (_app is { } app)
+                    {
+                        _app = null;
+                        _launchedByUs = false;
+                        _launchedPid = 0;
+                        Marshal.ReleaseComObject(app);
+                    }
                 }
             });
         }

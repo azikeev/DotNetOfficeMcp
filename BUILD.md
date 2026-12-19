@@ -6,7 +6,7 @@
 
 - Windows и .NET 10 SDK. Проверить установленные версии SDK можно командой `dotnet --list-sdks`.
 - При первом запуске сборки нужен доступ к источнику пакетов NuGet, если зависимостей ещё нет в локальном кеше.
-- Для сборки и файловых тестов Microsoft Office не нужен. Для полного прогона Live установите настольные Excel и Word.
+- Для сборки и обычных тестов Microsoft Office не нужен. Для работы с книгами и тестов Excel Live нужен настольный Excel. Для документов и тестов Word Live нужен настольный Word.
 
 Все команды выполняются в PowerShell из каталога, где лежат `OfficeDotNetMCP.csproj` и `OfficeDotNetMCP.slnx`.
 
@@ -38,18 +38,18 @@ dotnet publish .\OfficeDotNetMCP.csproj -c Release --no-self-contained -o .\bin\
 dotnet run --project .\OfficeDotNetMCP.csproj -c Release --no-build -- --apps excel,word
 ```
 
-При запуске сервер пишет в `stderr` выбранные приложения и число зарегистрированных инструментов. Затем он ждёт сообщения JSON-RPC в стандартном вводе. Для остановки нажмите Ctrl+C. Проверить обмен сообщениями можно через [вызов ping в клиенте](README.md#подключение).
+При запуске сервер пишет в `stderr` выбранные приложения и число зарегистрированных инструментов. Без фильтров для двух приложений их 82, для одного Excel — 59, для одного Word — 24. Затем он ждёт сообщения JSON-RPC в стандартном вводе. Для остановки нажмите Ctrl+C. Проверить обмен сообщениями можно через [вызов ping в клиенте](README.md#подключение).
 
 Если сборка сообщает, что исполняемый файл или библиотека заняты, отключите соответствующий сервер в MCP-клиенте и повторите сборку.
 
 ## Настроить сервер вне клиента
 
-Аргументы запуска описаны в [разделе о доступе](README.md#настройка-доступа). Эти же параметры можно задать в `appsettings.json` рядом с исполняемым файлом. Пример включает только файловый режим для обоих приложений.
+Аргументы запуска описаны в [разделе о доступе](README.md#настройка-доступа). Эти же параметры можно задать в `appsettings.json` рядом с исполняемым файлом. В этом примере клиент может проверить связь и получить списки открытых книг и документов.
 
 ```json
 {
   "apps": "excel,word",
-  "tools": "ping,excel_file_*,word_file_*"
+  "tools": "ping,excel_live_list_workbooks,word_live_list_documents"
 }
 ```
 
@@ -57,22 +57,39 @@ dotnet run --project .\OfficeDotNetMCP.csproj -c Release --no-build -- --apps ex
 
 ## Запустить тесты
 
-В обычном сеансе без `OFFICEMCP_LIVE_TESTS=1` тесты Live пропускаются. Для остальных тестов выполните команду ниже.
-
-```powershell
-dotnet test .\OfficeDotNetMCP.slnx -c Release
-```
-
-Чтобы запустить и файловые тесты, и Live, выполните следующий блок. Тесты Live работают с настоящими приложениями Excel и Word. Блок восстанавливает прежнее значение переменной окружения после прогона.
+Обычный прогон охватывает всё решение. При отключённой переменной `OFFICEMCP_LIVE_TESTS` тесты Live отображаются как пропущенные.
 
 ```powershell
 $previous = $env:OFFICEMCP_LIVE_TESTS
 try {
-    $env:OFFICEMCP_LIVE_TESTS = '1'
-    dotnet test .\OfficeDotNetMCP.slnx -c Release --blame-hang-timeout 120s
+    $env:OFFICEMCP_LIVE_TESTS = $null
+    dotnet build .\OfficeDotNetMCP.slnx -c Release
+    if ($LASTEXITCODE) { throw 'Ошибка сборки' }
+    dotnet test .\OfficeDotNetMCP.slnx -c Release --no-build --logger 'trx;LogFileName=ordinary.trx'
+    if ($LASTEXITCODE) { throw 'Ошибка обычного прогона' }
 } finally {
     $env:OFFICEMCP_LIVE_TESTS = $previous
 }
 ```
 
-Для отдельного прогона Live добавьте к команде `dotnet test` параметр `--filter "FullyQualifiedName~Live"`.
+После успешного обычного прогона сохраните свою работу и закройте Excel и Word. Запускайте тесты Live последовательно на той же сборке в интерактивном сеансе Windows. Во время проверки не открывайте приложения Office и не запускайте параллельно сборку или другие тесты.
+
+```powershell
+$previous = $env:OFFICEMCP_LIVE_TESTS
+try {
+    $env:OFFICEMCP_LIVE_TESTS = '1'
+    foreach ($app in 'Excel', 'Word') {
+        if (Get-Process EXCEL,WINWORD -ErrorAction SilentlyContinue) {
+            throw 'Обнаружен открытый Excel или Word'
+        }
+        dotnet test .\OfficeDotNetMCP.slnx -c Release --no-build `
+            --filter "OfficeLive=$app" --blame-hang-timeout 240s `
+            --logger "trx;LogFileName=$app.trx"
+        if ($LASTEXITCODE) { throw "Ошибка прогона $app Live" }
+    }
+} finally {
+    $env:OFFICEMCP_LIVE_TESTS = $previous
+}
+```
+
+В каталоге `TestResults` тестового проекта проверьте свежие отчёты TRX. Обе выборки Live должны содержать тесты и завершиться без пропусков, ошибок и прерываний. Проверьте, что при запуске каждой выборки работало только нужное приложение, после прогона не остались процессы `EXCEL`, `WINWORD` или `testhost` и не появились новые файлы `*_hangdump.dmp` или `Sequence_*.xml`.

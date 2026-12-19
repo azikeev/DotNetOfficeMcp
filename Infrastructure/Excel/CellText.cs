@@ -32,9 +32,6 @@ internal static class CellText
         _ => Convert.ToString(value, CultureInfo.InvariantCulture),
     };
 
-    public static bool Matches(string text, string query, bool whole, StringComparison comparison) =>
-        whole ? string.Equals(text, query, comparison) : text.Contains(query, comparison);
-
     /// <summary>Turns replacement text into a cell value: '=...' formula, boolean, number or string.</summary>
     public static object? ToCellContent(string text)
     {

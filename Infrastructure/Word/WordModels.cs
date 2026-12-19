@@ -103,7 +103,7 @@ public sealed record WordPropertiesSpec(
     IReadOnlyDictionary<string, System.Text.Json.JsonElement>? Custom = null);
 
 /// <summary>Comment anchored to a paragraph char range (0-based, end exclusive).
-/// Id is the w:id in file mode and the 1-based Comments index in live mode.
+/// Id is the 1-based index in the Word Comments collection.
 /// EndParagraphIndex is the range's final paragraph for cross-paragraph ranges;
 /// null means the range ends in ParagraphIndex (live mode clamps to the start paragraph).</summary>
 public sealed record WordCommentInfo(int Id, int ParagraphIndex, int CharStart, int CharEnd,

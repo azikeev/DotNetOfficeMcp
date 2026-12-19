@@ -466,18 +466,18 @@ public sealed partial class ExcelLiveService
                 }
             }
 
-            var tableStyle = (ExcelInterop.TableStyle)table.TableStyle;
-            string style;
+            // Imported ListObjects can have no table style. The COM property
+            // is a variant and can also contain a name instead of a style RCW.
+            object? tableStyle = table.TableStyle;
             try
             {
-                style = tableStyle.Name;
+                string? style = tableStyle is ExcelInterop.TableStyle named ? named.Name : tableStyle as string;
+                return new TableInfo(sheet, table.Name, address, columnNames, style);
             }
             finally
             {
                 ComRelease.Release(tableStyle);
             }
-
-            return new TableInfo(sheet, table.Name, address, columnNames, style);
         }
         finally
         {

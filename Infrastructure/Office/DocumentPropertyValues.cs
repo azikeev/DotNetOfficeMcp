@@ -14,12 +14,6 @@ internal static class DocumentPropertyValues
             .ToUniversalTime()
             .ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 
-    public static DateTime? ParseIso(string? text) =>
-        DateTime.TryParse(text, CultureInfo.InvariantCulture,
-            DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsed)
-            ? parsed
-            : null;
-
     /// <summary>JSON value to a custom property value; null means 'delete the property'.</summary>
     public static object? FromJson(string name, JsonElement value) => value.ValueKind switch
     {
