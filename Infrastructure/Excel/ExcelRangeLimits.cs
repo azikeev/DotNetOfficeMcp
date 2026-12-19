@@ -63,7 +63,7 @@ internal static class ExcelRangeLimits
         if (cells > MaxDenseCells)
         {
             throw OfficeMcpException.InvalidData(
-                $"диапазон слишком велик для плотной операции ({cells} ячеек, лимит {MaxDenseCells}); разбейте запрос на части или используйте live-режим");
+                $"диапазон слишком велик для плотной операции ({cells} ячеек, лимит {MaxDenseCells}); разбейте запрос на части");
         }
     }
 }

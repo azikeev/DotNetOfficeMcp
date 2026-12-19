@@ -22,7 +22,7 @@ public sealed partial class ExcelLiveService
                 foreach (var ws in sheets)
                 {
                     var name = ws.Name;
-                    if (!AppendSheet(result, name, errors, Positions(ws, errors), position =>
+                    if (!AppendSheet(result, name, errors, Positions(ws, name, errors), position =>
                     {
                         var address = position.Address;
                         var cell = ws.Range[address];
@@ -52,14 +52,15 @@ public sealed partial class ExcelLiveService
             }
             return true;
         }
-        catch (Exception ex) when (ex is COMException or InvalidComObjectException)
+        catch (Exception ex) when (ex is COMException or InvalidComObjectException or InvalidCastException)
         {
             throw MapComError(ex, $"{(errors ? "find_errors" : "get_formulas")} / SpecialCells / {name}");
         }
     }
 
-    private static RangeRef RangeBounds(ExcelRange range)
+    internal static RangeRef RangeBounds(ExcelRange range)
     {
+        if (range is null) throw new COMException("Excel не вернул диапазон ячеек.");
         ExcelRange? rows = null, columns = null;
         try
         {
@@ -72,7 +73,7 @@ public sealed partial class ExcelLiveService
 
     internal int RowsPerBlock(int columns) => Math.Max(1, _maxReadCells / columns);
 
-    private IEnumerable<CellRef> Positions(ExcelWorksheet sheet, bool errors)
+    private IEnumerable<CellRef> Positions(ExcelWorksheet sheet, string name, bool errors)
     {
         var used = sheet.UsedRange;
         RangeRef bounds;
@@ -89,8 +90,8 @@ public sealed partial class ExcelLiveService
             var range = block.Start == block.End ? sheet.Cells : sheet.Range[block.Address];
             try
             {
-                var formulas = SelectAreas(range, XlCellType.xlCellTypeFormulas, errors);
-                var all = errors ? formulas.Concat(SelectAreas(range, XlCellType.xlCellTypeConstants, true)) : formulas;
+                var formulas = SelectAreas(name, range, XlCellType.xlCellTypeFormulas, errors);
+                var all = errors ? formulas.Concat(SelectAreas(name, range, XlCellType.xlCellTypeConstants, true)) : formulas;
                 foreach (var cell in MergeAreas(all))
                     if (cell.Row >= first && cell.Row <= block.End.Row) yield return cell;
             }
@@ -112,19 +113,34 @@ public sealed partial class ExcelLiveService
         }
     }
 
-    private static IEnumerable<RangeRef> SelectAreas(ExcelRange source, XlCellType type, bool errors)
+    internal static ExcelRange? QuerySpecial(string name, XlCellType type, bool errors,
+        Func<ExcelRange> query, Func<object?> hasFormula)
+    {
+        try
+        {
+            return query() ?? throw new COMException("Excel не подтвердил отсутствие совпадений SpecialCells.");
+        }
+        catch (Exception ex) when (ex is COMException or InvalidComObjectException)
+        {
+            string diagnostic = "";
+            if (ex is COMException com && NoMatchingCells(com, errors, hasFormula,
+                probe => diagnostic = $" / HasFormula HRESULT 0x{probe.HResult:X8}")) return null;
+
+            var branch = type == XlCellType.xlCellTypeFormulas ? "formulas" : "constants";
+            throw MapComError(ex,
+                $"{(errors ? "find_errors" : "get_formulas")} / SpecialCells / {name} / {branch}{diagnostic}");
+        }
+    }
+
+    private static IEnumerable<RangeRef> SelectAreas(string name, ExcelRange source, XlCellType type, bool errors)
     {
         ExcelRange? matches = null;
         Areas? areas = null;
         try
         {
-            try
-            {
-                matches = errors ? source.SpecialCells(type, XlSpecialCellsValue.xlErrors) : source.SpecialCells(type);
-                if (matches == null)
-                    throw new COMException("Excel не подтвердил отсутствие совпадений SpecialCells.");
-            }
-            catch (COMException ex) when (NoMatchingCells(ex, errors, () => source.HasFormula)) { }
+            matches = QuerySpecial(name, type, errors,
+                () => errors ? source.SpecialCells(type, XlSpecialCellsValue.xlErrors) : source.SpecialCells(type),
+                () => source.HasFormula);
             if (matches == null) yield break;
             areas = matches.Areas;
             int count = areas.Count;
@@ -140,7 +156,8 @@ public sealed partial class ExcelLiveService
 
     // Excel also reports unrelated failures as 1004. HasFormula can confirm the
     // absence of formulas, but cannot rule out errors in constant cells.
-    internal static bool NoMatchingCells(COMException ex, bool errors = true, Func<object?>? hasFormula = null)
+    internal static bool NoMatchingCells(COMException ex, bool errors = true, Func<object?>? hasFormula = null,
+        Action<Exception>? probeFailed = null)
     {
         if (ex.HResult != unchecked((int)0x800A03EC)) return false;
         if (ex.Message.Trim().TrimEnd('.') is "No cells were found" or "Ячейки не найдены" or
@@ -150,7 +167,7 @@ public sealed partial class ExcelLiveService
         try { return hasFormula() is false; }
         catch (Exception probe) when (probe is COMException or InvalidComObjectException)
         {
-            // Preserve the original sheet and HRESULT in AppendSheet.
+            probeFailed?.Invoke(probe);
             return false;
         }
     }

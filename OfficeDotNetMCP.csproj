@@ -20,48 +20,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="session-state\files\e2e-complex-20261213\prompt.txt" />
-    <Content Include="session-state\files\e2e-econ-20261213\prompt.txt" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <None Include="session-state\files\e2e-econ-20261213\verify.py" />
-    <None Include="session-state\files\e2e-lifecycle-20261213\run.py" />
-    <None Include="session-state\files\e2e-p1-20261214\run.py" />
-    <None Include="session-state\files\e2e-r10-20261214\run.py" />
-    <None Include="session-state\files\e2e-r10-20261214\smoke.py" />
-    <None Include="session-state\files\e2e-r11-20261214\fixturegen\fixturegen.csproj" />
-    <None Include="session-state\files\e2e-r11-20261214\run.py" />
-    <None Include="session-state\files\e2e-r11-20261214\smoke.py" />
-    <None Include="session-state\files\e2e-r12-20261214\fixturegen\fixturegen.csproj" />
-    <None Include="session-state\files\e2e-r12-20261214\run.py" />
-    <None Include="session-state\files\e2e-r12-20261214\smoke.py" />
-    <None Include="session-state\files\e2e-r13-20261214\fixturegen\fixturegen.csproj" />
-    <None Include="session-state\files\e2e-r13-20261214\run.py" />
-    <None Include="session-state\files\e2e-r13-20261214\verify.py" />
-    <None Include="session-state\files\e2e-r14-20261214\fixturegen\fixturegen.csproj" />
-    <None Include="session-state\files\e2e-r14-20261214\run.py" />
-    <None Include="session-state\files\e2e-r14-20261214\verify.py" />
-    <None Include="session-state\files\e2e-r15-20261215\fixturegen\fixturegen.csproj" />
-    <None Include="session-state\files\e2e-r15-20261215\run.py" />
-    <None Include="session-state\files\e2e-r15-20261215\verify.py" />
-    <None Include="session-state\files\e2e-r16-20261216\check_transcript.py" />
-    <None Include="session-state\files\e2e-r16-20261216\fixturegen\fixturegen.csproj" />
-    <None Include="session-state\files\e2e-r16-20261216\run.py" />
-    <None Include="session-state\files\e2e-r16-20261216\verify.py" />
-    <None Include="session-state\files\e2e-r8-20261213\run.py" />
-    <None Include="session-state\files\e2e-r9-20261214\run.py" />
-    <None Include="session-state\files\fix-verify-20261213\probe.py" />
-    <None Include="session-state\files\r13-plan.md" />
-    <None Include="session-state\files\r14-plan.md" />
-    <None Include="session-state\files\r15-plan.md" />
-    <None Include="session-state\files\r16-plan.md" />
-    <None Include="session-state\files\r18-ledger.md" />
-    <None Include="session-state\files\r19-resume.md" />
-    <None Include="session-state\files\split-word-service.py" />
-  </ItemGroup>
-
-  <ItemGroup>
     <!-- Local-copy PIAs (Excel + office + VBE). ExcludeAssets=build disables the package's
          forced type embedding: embedded interop types cannot appear in public API signatures (CS1769). -->
     <PackageReference Include="ExcelDna.Interop" Version="16.0.0" ExcludeAssets="build" />
@@ -69,7 +27,4 @@
     <PackageReference Include="Microsoft.Office.Interop.Word" Version="15.0.4797.1003" ExcludeAssets="build" NoWarn="NU1701" />
     <PackageReference Include="ModelContextProtocol" Version="2.4.1" />
   </ItemGroup>
-
-
-
 </Project>

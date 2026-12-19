@@ -21,11 +21,20 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
 
     private ExcelApplication? _app;
     private bool _launchedByUs;
+    private int _launchedPid;
+
+    internal static int ResolveExitPid(int launchedPid, Func<int> readWindow)
+    {
+        if (launchedPid > 0) return launchedPid;
+        try { return OfficeAppHealth.TryGetProcessId(readWindow()); }
+        catch (Exception ex) when (ex is COMException or InvalidComObjectException) { return 0; }
+    }
 
     internal int? GetOwnedProcessId()
     {
         if (!_launchedByUs || _app is null) return null;
         var pid = OfficeAppHealth.TryGetProcessId(_app.Hwnd);
+        if (_launchedPid > 0 && pid != _launchedPid) return null;
         return pid > 0 ? pid : null;
     }
 
@@ -62,6 +71,7 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
             ComRelease.Release(_app);
             _app = null;
             _launchedByUs = false;
+            _launchedPid = 0;
         }
 
         if (!RunningObjectTable.TryGetObject(IsExcelMoniker, out var obj))
@@ -77,6 +87,7 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
             {
                 _app = candidate;
                 _launchedByUs = false;
+                _launchedPid = 0;
                 logger.LogInformation("Attached to a running Excel instance.");
                 return _app;
             }
@@ -139,6 +150,7 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
         _app = app;
         _launchedByUs = true;
         app.Visible = true; // Live mode: changes must be visible to the user.
+        _launchedPid = ResolveExitPid(0, () => app.Hwnd);
         logger.LogInformation("Launched a new Excel instance.");
         return app;
     }
@@ -180,9 +192,10 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
             return;
         }
 
+        var pid = ResolveExitPid(_launchedPid, () => app.Hwnd);
         _app = null;
         _launchedByUs = false;
-        var pid = OfficeAppHealth.TryGetProcessId(app.Hwnd);
+        _launchedPid = 0;
         try
         {
             app.Quit();
@@ -195,7 +208,10 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
         // Excel stays alive after Quit while any external client holds a ROT reference, and
         // its moniker lingers until the process dies — wait so the next call never attaches
         // to the dying instance (which would keep it alive indefinitely).
+        var start = System.Diagnostics.Stopwatch.GetTimestamp();
         OfficeAppHealth.WaitForExit(pid, logger);
+        logger.LogDebug("Excel last close PID {Pid}, WaitForExit {ElapsedMs} ms",
+            pid, System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
         logger.LogInformation("Quit the launched Excel instance after its last workbook was closed.");
     }
 
@@ -222,6 +238,7 @@ public sealed class ExcelAppManager(ComDispatcher com, ILogger<ExcelAppManager> 
                     {
                         _app = null;
                         _launchedByUs = false;
+                        _launchedPid = 0;
                         Marshal.ReleaseComObject(app);
                     }
                 }

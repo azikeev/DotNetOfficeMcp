@@ -24,6 +24,9 @@ public sealed class WordAppManager(ComDispatcher com, ILogger<WordAppManager> lo
     private bool _launchedByUs;
     private int _launchedPid;
 
+    internal int? GetOwnedProcessId() =>
+        _launchedByUs && _app is not null && _launchedPid > 0 ? _launchedPid : null;
+
     public static bool IsWordInstalled => Type.GetTypeFromProgID("Word.Application") is not null;
 
     /// <summary>Returns the already-running Word (or the one we manage), without launching.</summary>
@@ -189,7 +192,9 @@ public sealed class WordAppManager(ComDispatcher com, ILogger<WordAppManager> lo
     internal void WarnCleanup(Exception ex) =>
         logger.LogWarning(ex, "Ошибка очистки после закрытия документа Word.");
 
-    internal void QuitIfIdle()
+    internal void QuitIfIdle() => QuitIfIdleCore(disposing: false);
+
+    private void QuitIfIdleCore(bool disposing)
     {
         if (_app is null || !_launchedByUs)
         {
@@ -210,6 +215,8 @@ public sealed class WordAppManager(ComDispatcher com, ILogger<WordAppManager> lo
 
         if (count > 0)
         {
+            if (disposing)
+                logger.LogWarning("Leaving the launched Word running: {Count} document(s) still open.", count);
             return;
         }
 
@@ -248,7 +255,7 @@ public sealed class WordAppManager(ComDispatcher com, ILogger<WordAppManager> lo
             {
                 try
                 {
-                    QuitIfIdle();
+                    QuitIfIdleCore(disposing: true);
                 }
                 finally
                 {
