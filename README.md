@@ -53,14 +53,26 @@ dotnet build .\OfficeDotNetMCP.csproj -c Release
 
 ## Работа с книгами и документами
 
+Сервер предлагает 58 команд Excel и 23 команды Word. В таблице имена приведены без префиксов `excel_live_` и `word_live_`, полностью с параметрами они описаны в [TOOLS.md](TOOLS.md).
+
 | Действие | Excel | Word |
 |---|---|---|
-| Найти открытый файл | `excel_live_list_workbooks` | `word_live_list_documents` |
-| Открыть по полному пути | `excel_live_open_workbook` | `word_live_open_document` |
-| Создать | `excel_live_create_workbook` | `word_live_create_document` |
-| Прочитать | `excel_live_read_range` | `word_live_read_text`, `word_live_read_table` |
-| Изменить | `excel_live_write_range` | `word_live_replace_text`, `word_live_write_table` |
-| Сохранить | `excel_live_save` | `word_live_save` |
+| Найти открытый файл | `list_workbooks` | `list_documents` |
+| Открыть по полному пути | `open_workbook` | `open_document` |
+| Создать | `create_workbook` | `create_document` |
+| Закрыть | `close_workbook` | `close_document` |
+| Сохранить | `save` | `save` |
+| Прочитать | `read_range` | `read_text`, `read_table`, `get_structure` |
+| Изменить | `write_range`, `fill_range`, `clear_range`, `copy_range`, `paste_special` | `insert_paragraphs`, `delete_paragraphs`, `write_table` |
+| Найти и заменить | `find`, `replace` | `replace_text` |
+| Формулы и вычисление | `get_formulas`, `find_errors`, `evaluate`, `recalculate`, `goal_seek`, `trace_dependencies` | — |
+| Строки, столбцы, порядок | `insert_rows`, `delete_rows`, `insert_columns`, `delete_columns`, `set_rows`, `set_columns`, `sort`, `filter`, `remove_duplicates` | — |
+| Листы | `add_sheet`, `rename_sheet`, `copy_sheet`, `move_sheet`, `delete_sheet`, `set_sheet_visibility` | — |
+| Оформление | `set_format`, `set_number_format`, `merge_cells`, `unmerge_cells`, `freeze_panes`, `set_conditional_format`, `set_data_validation`, `set_hyperlink` | `set_format`, `set_header_footer`, `set_page_setup`, `update_toc` |
+| Таблицы, диаграммы, сводные, рисунки | `create_table`, `list_tables`, `add_table_row`, `create_chart`, `list_charts`, `create_pivot`, `refresh_pivot`, `insert_image` | `create_table`, `insert_image` |
+| Именованные диапазоны | `define_name`, `list_names`, `delete_name` | — |
+| Комментарии и свойства | `set_comment`, `get_comments`, `set_properties`, `get_properties` | `set_comment`, `get_comments`, `set_properties`, `get_properties` |
+| Экспорт | `export_chart` | `export_pdf` |
 
 При открытии или создании сервер при необходимости запускает приложение. Передавайте имя или полный путь открытой книги в `workbook`, документа в `document`. Имена листов есть в ответе при открытии и в списке книг.
 
@@ -72,7 +84,3 @@ dotnet build .\OfficeDotNetMCP.csproj -c Release
 - `excel_live_get_formulas` и `excel_live_find_errors` отдают совпадения страницами: передайте `startIndex` (от нуля) и `maxResults` от 1 до 2 000 (по умолчанию 2 000). При `truncated=true` продолжите с `nextIndex`. Снимок состояния книги между страницами тоже не делается.
 - Если Excel сообщает об отсутствии совпадений на незнакомом языке, `excel_live_find_errors` может вернуть ошибку даже на листе без ошибок. В тексте ошибки указаны проверявшаяся ветвь (формулы или константы) и, если не сработала косвенная проверка, её HRESULT. Полнота поиска в этом случае всё равно не подтверждена.
 - В Word строка поиска ограничена 255 символами после экранирования. Каждый знак `^` занимает два символа.
-
-## Переход на Live
-
-Начиная с R24 команды `excel_file_*` и `word_file_*` удалены. Перенаправления на Live нет. Разрешите нужные команды явно, обновите фильтры и аргументы вызовов. Вместо отдельного чтения файла с диска откройте его в приложении или выберите уже открытый экземпляр. [Подробнее о миграции](CHANGELOG.md).
