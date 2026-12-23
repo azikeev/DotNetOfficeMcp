@@ -5,6 +5,10 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- Release ships as one exe (framework-dependent single file) instead of ~40 dlls; plain build/test unaffected. -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <DebugType Condition="'$(Configuration)'=='Release'">embedded</DebugType>
   </PropertyGroup>
 
   <ItemGroup>

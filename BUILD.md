@@ -28,7 +28,7 @@ dotnet publish .\OfficeDotNetMCP.csproj -c Release --no-self-contained -o .\bin\
 (Resolve-Path .\bin\publish\OfficeDotNetMCP.exe).Path
 ```
 
-Скопируйте всё содержимое `bin\publish` вместе с библиотеками и файлами конфигурации, например в `C:\Apps\OfficeDotNetMCP`. Для этого варианта на целевом компьютере нужна среда выполнения .NET 10. Команда `dotnet --list-runtimes` должна показать `Microsoft.NETCore.App 10.0.x`.
+Публикация собирает сервер в один файл: все зависимые библиотеки вшиты в `OfficeDotNetMCP.exe`. Скопируйте этот файл (плюс `appsettings.json`, если используете его рядом с сервером) в целевой каталог, например в `C:\Apps\OfficeDotNetMCP`. Для этого варианта на целевом компьютере нужна среда выполнения .NET 10. Команда `dotnet --list-runtimes` должна показать `Microsoft.NETCore.App 10.0.x`.
 
 ## Проверить запуск
 
